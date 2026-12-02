@@ -198,10 +198,11 @@ class MainWindow(QMainWindow):
             "Welcome to Encore. Please load a Kilosort directory to begin."
         )
 
-        # selection timer for debouncing rapid selections
+        # selection timer for debouncing rapid selections (35ms coalesces key
+        # repeat without adding perceptible click latency)
         self.selection_timer = QTimer(self)
         self.selection_timer.setSingleShot(True)
-        self.selection_timer.setInterval(150)
+        self.selection_timer.setInterval(35)
         self.selection_timer.timeout.connect(self._process_selection)
         self._pending_cluster_id = None
 
@@ -1087,7 +1088,7 @@ class MainWindow(QMainWindow):
         # waiting for the raw-file features below (PLAN.md Q45).
         if getattr(self, "population_view_enabled", False):
             try:
-                if population_group_plots_cached(self._get_pop_subset_ids()):
+                if population_group_plots_cached(self._get_pop_subset_ids(), self):
                     callbacks.refresh_population_overlays(self, cluster_id)
             except Exception as e:
                 logger.error(f"Population overlay update failed: {e}")
@@ -1127,13 +1128,22 @@ class MainWindow(QMainWindow):
         self._cleanup_thread("feature_worker_thread")     # finished: its loop quits at once
         self._feature_busy = True
         self._feature_pending = None
+        dm = self.data_manager
+        gen = getattr(dm, "generation", None)
         self.feature_worker_thread = QThread()
-        self.feature_worker = FeatureWorker(self.data_manager, cluster_id)
+        self.feature_worker = FeatureWorker(dm, cluster_id)
         self.feature_worker.moveToThread(self.feature_worker_thread)
-        self.feature_worker.features_ready.connect(self.on_features_ready)
+        self.feature_worker.features_ready.connect(
+            lambda cid, feats, _dm=dm, _gen=gen: self.on_features_ready(
+                cid, feats, _dm=_dm, _gen=_gen
+            )
+        )
         self.feature_worker.features_ready.connect(self._feature_worker_done)
         self.feature_worker.error.connect(
-            lambda msg: self.status_bar.showMessage(msg, 4000)
+            lambda msg, _dm=dm: (
+                self.status_bar.showMessage(msg, 4000)
+                if self.data_manager is _dm else None
+            )
         )
         self.feature_worker.error.connect(self._feature_worker_done)
         self.feature_worker_thread.started.connect(self.feature_worker.run)
@@ -1282,11 +1292,20 @@ class MainWindow(QMainWindow):
         )
         callbacks.redraw_population_panels(self, subset=group_ids)
 
-    def on_features_ready(self, cluster_id, features):
+    def on_features_ready(self, cluster_id, features, _dm=None, _gen=None):
         """
-        Cache features and update UI ONLY if still the current selection.
+        Cache features and update UI ONLY if still the current selection and dataset.
         Prevents stale data from overwriting fresh results.
         """
+        if _dm is not None and (
+            self.data_manager is not _dm
+            or (_gen is not None and getattr(self.data_manager, "generation", None) != _gen)
+        ):
+            logger.debug(
+                "Discarding stale features for C%s from previous dataset", cluster_id
+            )
+            return
+
         current_selection = self._get_selected_cluster_id()
 
         # CRITICAL: Discard stale results BEFORE caching
@@ -1331,9 +1350,20 @@ class MainWindow(QMainWindow):
                 thread.quit()
                 if not thread.wait(timeout_ms):  # Timeout prevents infinite waits
                     logger.warning(
-                        f"Thread {thread_attr} didn't exit cleanly, terminating")
-                    thread.terminate()
-                    thread.wait(1000)
+                        f"Thread {thread_attr} didn't exit within {timeout_ms}ms; retiring safely"
+                    )
+                    retired = getattr(self, "_retired_load_threads", None)
+                    if retired is None:
+                        retired = []
+                        self._retired_load_threads = retired
+                    retired.append(thread)
+                    try:
+                        thread.finished.connect(
+                            lambda t=thread: retired.remove(t) if t in retired else None
+                        )
+                        thread.finished.connect(thread.deleteLater)
+                    except Exception:
+                        pass
         except RuntimeError:
             logger.debug("%s was already deleted; nothing to stop", thread_attr)
         setattr(self, thread_attr, None)
@@ -1418,17 +1448,21 @@ class MainWindow(QMainWindow):
             # rebuild so chirp-tab scroll does not redraw them every time.
             try:
                 subset = self._get_pop_subset_ids()
-                if not population_group_plots_cached(subset):
+                if not population_group_plots_cached(subset, self):
                     callbacks.redraw_population_panels(self, subset=subset)
             except Exception as e:
                 logger.error(
                     f"Failed to update population panels on cell selection: {e}"
                 )
 
+        # Keep the Similarity sidebar synced with the selected cell on every tab
+        # so Ctrl+D/C/E/W/X/A never marks a stale previously-viewed cell.
+        if hasattr(self, "similarity_panel"):
+            self.similarity_panel.update_main_cluster_id(cluster_id)
+
         # --- ONLY UPDATE STANDARD PLOTS WHEN THAT TAB IS VISIBLE ---
         if current_tab == self.standard_plots_panel:
             self.standard_plots_panel.update_all(cluster_id)
-            self.similarity_panel.update_main_cluster_id(cluster_id)
 
         # --- UPDATE ONLY THE ACTIVE TAB ---
         if current_tab == self.ei_panel:
@@ -1436,7 +1470,6 @@ class MainWindow(QMainWindow):
                 self.ei_panel.update_ei([cluster_id])
             except Exception as e:
                 logger.error(f"Draw plots EI update failed: {e}")
-            self.similarity_panel.update_main_cluster_id(cluster_id)
 
         elif current_tab == self.chirp_panel:
             self.chirp_panel.update_all(cluster_id)
@@ -1541,7 +1574,7 @@ class MainWindow(QMainWindow):
         self.collapse_all_btn.setStyleSheet(ghost)
 
         self.reset_button = QPushButton("↺")
-        self.reset_button.setToolTip("Reset View")
+        self.reset_button.setToolTip("Reset tree to original groups (asks confirmation)")
         self.reset_button.setFixedSize(26, 26)
         self.reset_button.setStyleSheet(ghost)
 
@@ -2035,12 +2068,12 @@ class MainWindow(QMainWindow):
         )
 
         # Connect New Left Panel Buttons
-        self.filter_all_btn.clicked.connect(self.reset_views)
+        self.filter_all_btn.clicked.connect(self._on_filter_all_clicked)
         self.tree_view_button.clicked.connect(lambda: self._switch_left_view(0))
         self.table_view_button.clicked.connect(lambda: self._switch_left_view(1))
 
         self.collapse_all_btn.clicked.connect(self.collapse_tree)
-        self.reset_button.clicked.connect(self.reset_views)
+        self.reset_button.clicked.connect(self._on_reset_tree_clicked)
         # on_tab_changed is connected once, in __init__: a second connection
         # here ran every tab switch twice (two raw reads on Waveforms).
 
@@ -2109,6 +2142,8 @@ class MainWindow(QMainWindow):
 
     def _draw_population_panel_initial(self):
         """Draw population context after Qt has laid out the newly shown pane."""
+        if getattr(self, "data_manager", None) is None:
+            return
         selected = None
         try:
             selected = self._get_selected_cluster_id()
@@ -2242,9 +2277,11 @@ class MainWindow(QMainWindow):
 
         index = matches[0]
         self.tree_view.setCurrentIndex(index)
-        self.tree_view.selectionModel().select(
-            index, QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows
-        )
+        sel_model = self.tree_view.selectionModel()
+        if sel_model is not None:
+            sel_model.select(
+                index, QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows
+            )
         self.tree_view.scrollTo(index, QAbstractItemView.ScrollHint.PositionAtCenter)
         return True
 
@@ -2525,7 +2562,7 @@ class MainWindow(QMainWindow):
         box.setWindowTitle(f"Chirp QI — cell {cluster_id}")
         box.setTextFormat(Qt.RichText)
         box.setText("<br>".join(lines))
-        box.exec_()
+        box.exec()
 
     def open_table_context_menu(self, position):
         clicked_column = self._clicked_table_column_name(position)
@@ -2618,7 +2655,8 @@ class MainWindow(QMainWindow):
 
         # Case 1: A group/folder is selected in the Tree View
         if cluster_id is None and self.view_stack.currentIndex() == 0:
-            selection = self.tree_view.selectionModel().selectedIndexes()
+            sel_model = self.tree_view.selectionModel()
+            selection = sel_model.selectedIndexes() if sel_model is not None else []
             if selection:
                 item = tree_item_from_index(self.tree_model, selection[0])
                 if item and item.data(Qt.ItemDataRole.UserRole) is None:  # It's a group
@@ -2709,7 +2747,7 @@ class MainWindow(QMainWindow):
         if hasattr(model, "update_colors"):
             model.update_colors(self.get_current_colors())
 
-        proxy = self._install_table_proxy(model)
+        self._install_table_proxy(model)
 
         # Column header labels override (keeps internal df names intact)
         HEADER_LABELS = dict(TABLE_HEADER_LABELS)
@@ -3266,11 +3304,13 @@ class MainWindow(QMainWindow):
                     )
                     if matches:
                         index = matches[0]
-                        self.tree_view.selectionModel().select(
-                            index,
-                            QItemSelectionModel.ClearAndSelect
-                            | QItemSelectionModel.Rows,
-                        )
+                        sel_model = self.tree_view.selectionModel()
+                        if sel_model is not None:
+                            sel_model.select(
+                                index,
+                                QItemSelectionModel.ClearAndSelect
+                                | QItemSelectionModel.Rows,
+                            )
                         self.tree_view.scrollTo(
                             index, QAbstractItemView.ScrollHint.PositionAtCenter
                         )
@@ -3359,6 +3399,29 @@ class MainWindow(QMainWindow):
 
     def reset_views(self):
         callbacks.reset_views(self)
+
+    def _on_filter_all_clicked(self):
+        """Show all clusters without discarding user classification groups."""
+        self.filter_all_btn.setChecked(True)
+        if getattr(self, "cluster_search_bar", None) is not None:
+            self.cluster_search_bar.clear()
+
+    def _on_reset_tree_clicked(self):
+        """Confirm before resetting the classification tree to original groups."""
+        if self.data_manager is None:
+            return
+        ans = QMessageBox.question(
+            self,
+            "Reset Classification Tree",
+            "Reset the tree to its original groups?\n\n"
+            "Any unsaved group changes in the tree will be lost.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            if getattr(self, "cluster_search_bar", None) is not None:
+                self.cluster_search_bar.clear()
+            self.reset_views()
 
     def select_sta_view(self, view_type, _force_animation=False):
         """Select the STA view to display."""
@@ -3522,7 +3585,7 @@ class MainWindow(QMainWindow):
                 self, "Rename Group", "Enter group name:", text=item.text()
             )
             if ok and new_group_name:
-                callbacks.rename_class(self, item.text(), new_group_name)
+                callbacks.rename_class(self, item.text(), new_group_name, item=item)
         elif flatten_action is not None and action == flatten_action:
             callbacks.flatten_group(self, item)
         elif delete_action is not None and action == delete_action:
@@ -3579,10 +3642,15 @@ class MainWindow(QMainWindow):
         step = [0]
 
         def tick():
-            import sip
-
-            if sip.isdeleted(self.main_splitter):
-                return
+            try:
+                from qtpy import sip
+                if sip.isdeleted(self.main_splitter):
+                    return
+            except Exception:
+                try:
+                    self.main_splitter.sizes()
+                except RuntimeError:
+                    return
             step[0] += 1
             left = int(start_left + delta * step[0])
             if step[0] >= steps:
@@ -3686,6 +3754,11 @@ class MainWindow(QMainWindow):
             except RuntimeError:
                 pass  # already deleted by its own finished handler
 
+        # Signal background physics warm-up thread to exit early
+        warm_stop = getattr(self, "_physics_warm_stop", None)
+        if warm_stop is not None:
+            warm_stop.set()
+
         # Stop background workers first
         callbacks.stop_worker(self)
 
@@ -3696,10 +3769,21 @@ class MainWindow(QMainWindow):
             "standard_worker_thread",
             "ks_load_thread",
             "vision_load_thread",
+            "analysis_load_thread",
             "refine_thread",
             "_grating_batch_thread",
         ]:
             self._cleanup_thread(thread_attr, timeout_ms=1000)
+
+        # Wait briefly for any retired in-flight load threads
+        for entry in list(getattr(self, "_retired_load_threads", []) or []):
+            t = entry[0] if isinstance(entry, tuple) else entry
+            try:
+                if t is not None and t.isRunning():
+                    t.quit()
+                    t.wait(1000)
+            except RuntimeError:
+                pass
 
         # Also cleanup vision_load_worker if it exists. Same deleted-wrapper
         # hazard as the threads above: its own finished handler may already
@@ -3711,12 +3795,25 @@ class MainWindow(QMainWindow):
                 pass
             self.vision_load_worker = None
 
-        # Stop any running raw trace worker
+        # Stop panel-owned background workers cleanly
         if hasattr(self, "raw_panel"):
             try:
                 self.raw_panel._stop_worker()
             except (RuntimeError, AttributeError):
                 logger.debug("raw panel worker already gone", exc_info=True)
+        for panel_attr in ("grating_panel", "umap_panel"):
+            panel = getattr(self, panel_attr, None)
+            if panel is not None and hasattr(panel, "cleanup"):
+                try:
+                    panel.cleanup()
+                except (RuntimeError, AttributeError):
+                    logger.debug("%s cleanup skipped", panel_attr, exc_info=True)
+
+        try:
+            from qtpy.QtCore import QThreadPool
+            QThreadPool.globalInstance().waitForDone(1500)
+        except Exception:
+            pass
 
         # Close any open PyBinFileReader file handles to avoid leaking OS-level
         # file descriptors.  _close_raw_reader() is a no-op when raw_reader is
@@ -3724,15 +3821,22 @@ class MainWindow(QMainWindow):
         if self.data_manager is not None:
             self.data_manager._close_raw_reader()
 
-        # --- NEW: Automatic Temp File Cleanup Sweep ---
+        # Clean up only Encore-owned orphaned temp files (never user *.tmp files)
         try:
             if self.data_manager and self.data_manager.kilosort_dir:
                 import glob
                 import os
 
                 ks_dir = str(self.data_manager.kilosort_dir)
-                # Find all .tmp files in the Kilosort directory
-                tmp_files = glob.glob(os.path.join(ks_dir, "*.tmp"))
+                encore_tmp_patterns = (
+                    "*.pkl.tmp",
+                    "*.params.tmp",
+                    "encore_*.tmp",
+                    ".encore_*.tmp",
+                )
+                tmp_files = []
+                for pat in encore_tmp_patterns:
+                    tmp_files.extend(glob.glob(os.path.join(ks_dir, pat)))
                 for tmp_file in tmp_files:
                     try:
                         os.remove(tmp_file)

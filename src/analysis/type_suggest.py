@@ -47,7 +47,7 @@ class Suggestion:
 
 def _prep(X: np.ndarray) -> np.ndarray:
     """No-fit RF sizes become the run median (0): the forest needs numbers."""
-    return np.nan_to_num(np.asarray(X, dtype=float), nan=0.0)
+    return np.nan_to_num(np.asarray(X, dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
 
 
 class Suggester:
@@ -63,9 +63,12 @@ class Suggester:
         self.forest.fit(X, library.y)
         self._mu, self._sd = X.mean(axis=0), X.std(axis=0) + 1e-9
         Z = (X - self._mu) / self._sd
-        self._nn = NearestNeighbors(n_neighbors=K_NOVEL + 1).fit(Z)
+        self._k_novel = max(1, min(K_NOVEL, library.n - 1)) if library.n > 1 else 1
+        k_fit = min(self._k_novel + 1, library.n)
+        self._nn = NearestNeighbors(n_neighbors=k_fit).fit(Z)
         d, _ = self._nn.kneighbors(Z)
-        self.novel_threshold = float(np.percentile(d[:, -1], NOVEL_PERCENTILE))  # skip self
+        thr = float(np.percentile(d[:, -1], NOVEL_PERCENTILE))  # skip self
+        self.novel_threshold = max(thr, 1e-9)
         self.n_train = library.n
 
     def suggest(self, X: np.ndarray, polarity: Sequence[int]) -> List[Suggestion]:
@@ -75,16 +78,18 @@ class Suggester:
         proba = self.forest.predict_proba(X)
         names = list(self.forest.classes_)
         on = np.array([n.startswith("ON") for n in names])
-        d, _ = self._nn.kneighbors((X - self._mu) / self._sd, n_neighbors=K_NOVEL)
+        d, _ = self._nn.kneighbors((X - self._mu) / self._sd, n_neighbors=self._k_novel)
         novelty = d[:, -1] / self.novel_threshold
         out = []
         for i, p in enumerate(proba):
             pol = int(polarity[i])
             if pol != 0:
+                # Mask out opposite-polarity classes WITHOUT renormalizing tiny
+                # residual mass to 1.0 (a 2% ON / 98% OFF prediction must stay
+                # low-confidence, never become a 100% confident suggestion).
                 p = np.where(on == (pol > 0), p, 0.0)
-            total = p.sum()
-            ranked = [] if total <= 0 else sorted(
-                ((names[k], float(p[k] / total)) for k in range(len(names)) if p[k] > 0),
+            ranked = sorted(
+                ((names[k], float(p[k])) for k in range(len(names)) if p[k] > 0),
                 key=lambda t: -t[1])
             out.append(Suggestion(ranked, bool(novelty[i] > 1.0) or pol == 0,
                                   float(novelty[i]), pol))

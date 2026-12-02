@@ -712,8 +712,22 @@ class UMAPPanel(QWidget):
             QTimer.singleShot(60, lambda: self._highlight(self._pending_highlight))
 
     def resizeEvent(self, event):
+        """Reflow controls and invalidate blit cache; draw_event re-snapshots it."""
         super().resizeEvent(event)
         self._schedule_layout()
+        self._blit_bg = None
+        # Selectors are skipped while a canvas is 0×0 (hidden tab / collapsed
+        # splitter). Once the figure has a real size, attach them.
+        if (
+            not getattr(self, "_building", False)
+            and getattr(self, "embedding", None) is not None
+            and not getattr(self, "is_3d", False)
+            and (
+                getattr(self, "_rect_selector", None) is None
+                or getattr(self, "_lasso_selector", None) is None
+            )
+        ):
+            self.update_selector()
 
     def _schedule_layout(self):
         if getattr(self, "_layout_pending", False):
@@ -758,15 +772,23 @@ class UMAPPanel(QWidget):
             self.worker = None
 
         if self.worker_thread:
-            self.worker_thread.quit()
-            # Use timeout to prevent indefinite hangs (positional argument, not keyword)
-            if not self.worker_thread.wait(1000):  # 1 second timeout in ms
-                logger.warning(
-                    "UMAP worker thread did not stop gracefully, forcing termination"
-                )
-                self.worker_thread.terminate()
-                self.worker_thread.wait(500)
+            t = self.worker_thread
             self.worker_thread = None
+            t.quit()
+            if not t.wait(1000):
+                logger.warning(
+                    "UMAP worker thread still busy; retiring without unsafe terminate()"
+                )
+                retired = getattr(self, "_retired_threads", None)
+                if retired is None:
+                    retired = self._retired_threads = []
+                retired.append(t)
+                t.finished.connect(
+                    lambda _t=t: (
+                        retired.remove(_t) if _t in retired else None,
+                        _t.deleteLater(),
+                    )
+                )
 
         # --- Cluster Worker Cleanup ---
         if self.cluster_worker:
@@ -779,15 +801,23 @@ class UMAPPanel(QWidget):
             self.cluster_worker = None
 
         if self.cluster_worker_thread:
-            self.cluster_worker_thread.quit()
-            # Use timeout to prevent indefinite hangs (positional argument, not keyword)
-            if not self.cluster_worker_thread.wait(1000):  # 1 second timeout in ms
-                logger.warning(
-                    "Cluster worker thread did not stop gracefully, forcing termination"
-                )
-                self.cluster_worker_thread.terminate()
-                self.cluster_worker_thread.wait(500)
+            t = self.cluster_worker_thread
             self.cluster_worker_thread = None
+            t.quit()
+            if not t.wait(1000):
+                logger.warning(
+                    "Cluster worker thread still busy; retiring without unsafe terminate()"
+                )
+                retired = getattr(self, "_retired_threads", None)
+                if retired is None:
+                    retired = self._retired_threads = []
+                retired.append(t)
+                t.finished.connect(
+                    lambda _t=t: (
+                        retired.remove(_t) if _t in retired else None,
+                        _t.deleteLater(),
+                    )
+                )
 
     def reset_for_new_dataset(self):
         """Throw away everything that describes the previous preparation.
@@ -1874,7 +1904,7 @@ class UMAPPanel(QWidget):
         close_btn = QPushButton("Close")
         close_btn.clicked.connect(dlg.accept)
         l.addWidget(close_btn)
-        dlg.exec_()
+        dlg.exec()
 
     # ── selection ────────────────────────────────────────────────────────────
 
@@ -2018,7 +2048,7 @@ class UMAPPanel(QWidget):
         menu.addSeparator()
         clear_action = menu.addAction("Clear selection")
 
-        action = menu.exec_(QCursor.pos())
+        action = menu.exec(QCursor.pos())
         if action == create_action:
             self._create_group_from_selection()
         elif action == trash_action:
@@ -2202,20 +2232,6 @@ class UMAPPanel(QWidget):
             self._stamp_overlay()
         finally:
             self._in_draw = False
-
-    def resizeEvent(self, event):
-        """Invalidate the blit cache; the following draw_event re-snapshots it."""
-        super().resizeEvent(event)
-        self._blit_bg = None
-        # Selectors are skipped while a canvas is 0×0 (hidden tab / collapsed
-        # splitter). Once the figure has a real size, attach them.
-        if (
-            not self._building
-            and self.embedding is not None
-            and not self.is_3d
-            and (self._rect_selector is None or self._lasso_selector is None)
-        ):
-            self.update_selector()
 
     # Colour modes that hold integer cluster assignments rather than a
     # continuous metric — only these support "highlight this whole cluster".

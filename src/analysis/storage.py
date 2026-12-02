@@ -31,7 +31,6 @@ on local disk.
 """
 
 import logging
-import os
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -48,6 +47,12 @@ NETWORK_FSTYPES = frozenset({
 })
 
 
+def _unescape_mount_path(raw: str) -> str:
+    """Decode only /proc/mounts octal escapes (\\040, \\011, \\012, \\134)."""
+    import re
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), raw)
+
+
 def _mount_table():
     """``[(mountpoint, fstype)]`` from /proc/mounts, or [] where unreadable."""
     entries = []
@@ -57,8 +62,7 @@ def _mount_table():
                 parts = line.split()
                 if len(parts) < 3:
                     continue
-                # Mountpoints are octal-escaped in /proc/mounts (\040 for space).
-                mountpoint = parts[1].encode().decode("unicode_escape")
+                mountpoint = _unescape_mount_path(parts[1])
                 entries.append((mountpoint, parts[2]))
     except OSError:
         logger.debug("could not read /proc/mounts", exc_info=True)
@@ -68,24 +72,32 @@ def _mount_table():
 def filesystem_type(path):
     """Filesystem type backing *path*, or None if it cannot be determined.
 
-    Resolves the longest matching mountpoint, so ``/mnt/lab/x`` picks the
-    ``/mnt/lab`` entry rather than ``/``.
+    Resolves the longest matching mountpoint (with later overmounts winning ties,
+    e.g. a real ``cifs``/``nfs`` mount on top of an ``autofs`` trigger).
     """
     try:
         target = Path(path).resolve()
     except (OSError, ValueError):
         return None
+    target_str = str(target)
 
     best_type = None
     best_len = -1
     for mountpoint, fstype in _mount_table():
+        # Skip unrelated mountpoints before calling resolve() so a stale
+        # network mount elsewhere on the system cannot hang local path checks.
+        if mountpoint != "/" and not (
+            target_str == mountpoint or target_str.startswith(mountpoint.rstrip("/") + "/")
+        ):
+            continue
         try:
             mp = Path(mountpoint).resolve()
         except (OSError, ValueError):
             continue
         if target == mp or mp in target.parents:
-            if len(str(mp)) > best_len:
-                best_len = len(str(mp))
+            mp_len = len(str(mp))
+            if mp_len >= best_len:
+                best_len = mp_len
                 best_type = fstype
     return best_type
 
@@ -95,7 +107,7 @@ def is_network_path(path):
     fstype = filesystem_type(path)
     if fstype is None:
         return False
-    return fstype in NETWORK_FSTYPES or fstype.startswith("fuse.")
+    return fstype in NETWORK_FSTYPES
 
 
 def io_workers(path, local_default=4):

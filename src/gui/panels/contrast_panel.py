@@ -106,9 +106,15 @@ class ContrastPanel(QWidget):
         self.responsive_only_chk.setChecked(False)
         self.responsive_only_chk.setToolTip(
             "Hide light levels where this cell has no measurable response\n"
-            "(F1 at the top contrast below twice the blank-contrast F1).")
+            "(active measure at the top contrast below twice the blank contrast).")
         self.responsive_only_chk.toggled.connect(self.refresh)
         controls.addWidget(self.responsive_only_chk)
+
+        self.log_x_chk = QCheckBox("Log X")
+        self.log_x_chk.setChecked(False)
+        self.log_x_chk.setToolTip("Display contrast on a log₁₀ axis (positive contrasts only)")
+        self.log_x_chk.toggled.connect(self.refresh)
+        controls.addWidget(self.log_x_chk)
         controls.addStretch()
 
         self.lbl_summary = QLabel("")
@@ -229,10 +235,27 @@ class ContrastPanel(QWidget):
         self._draw_group(dm, levels)
 
     def _clear_curves(self):
+        self._curves.clear()
         for p in self.plots:
             p.clear()
         if self.cell_plot.legend is not None:
             self.cell_plot.legend.clear()
+
+    @staticmethod
+    def _effective_levels(levels, entries):
+        """Include fallback run keys (e.g. 'all' on unsplit files) when levels is empty."""
+        if levels:
+            return list(levels)
+        if not entries:
+            return []
+        return [(k, "All trials" if k == "all" else str(k)) for k in entries.keys()]
+
+    @staticmethod
+    def _entry_responsive(entry, measure_key):
+        by_m = entry.get("responsive_by_measure")
+        if isinstance(by_m, dict) and measure_key in by_m:
+            return bool(by_m[measure_key])
+        return bool(entry.get("responsive", False))
 
     # ── per-cell ─────────────────────────────────────────────────────────────
 
@@ -245,34 +268,57 @@ class ContrastPanel(QWidget):
                 "<b>Cell:</b> no contrast trials" if cid is not None else "")
             return
 
+        use_log_x = hasattr(self, "log_x_chk") and self.log_x_chk.isChecked()
+        self.cell_plot.setLogMode(x=use_log_x, y=False)
+        self.group_plot.setLogMode(x=use_log_x, y=False)
+
+        eff_levels = self._effective_levels(levels, entries)
         bits = []
-        for i, (run, label) in enumerate(levels):
+        nl_ratios = []
+        for i, (run, label) in enumerate(eff_levels):
             e = entries.get(run)
             if e is None:
                 continue
-            if self.responsive_only_chk.isChecked() and not e["responsive"]:
+            is_resp = self._entry_responsive(e, key)
+            if self.responsive_only_chk.isChecked() and not is_resp:
                 continue
             col = self._level_color(i)
-            x, y = e["contrasts"], e[key]
-            pen = pg.mkPen(col, width=2 if e["responsive"] else 1,
-                           style=Qt.SolidLine if e["responsive"] else Qt.DashLine)
-            name = f"{label} ({run})" + ("" if e["responsive"] else " — no response")
-            curve = self.cell_plot.plot(x, y, pen=pen, symbol="o", symbolSize=5,
+            x, y = np.asarray(e["contrasts"], dtype=float), np.asarray(e[key], dtype=float)
+            mask = (x > 0) if use_log_x else np.ones(len(x), dtype=bool)
+            xp, yp = x[mask], y[mask]
+            if not xp.size:
+                continue
+            pen = pg.mkPen(col, width=2 if is_resp else 1,
+                           style=Qt.SolidLine if is_resp else Qt.DashLine)
+            name = f"{label} ({run})" + ("" if is_resp else " — no response")
+            curve = self.cell_plot.plot(xp, yp, pen=pen, symbol="o", symbolSize=5,
                                         symbolBrush=col, symbolPen=None, name=name)
             self._curves.append(curve)
 
-            # No SEM is accumulated for F2, so don't borrow F0's and label it
-            # as this measure's spread.
-            sem = {"f1": e["f1_sem"], "f0": e["f0_sem"]}.get(key)
-            if sem is not None and np.isfinite(sem).any():
-                err = pg.ErrorBarItem(x=x, y=y, height=2 * np.nan_to_num(sem),
-                                      pen=pg.mkPen(col, width=1))
-                self.cell_plot.addItem(err)
+            sem = {"f1": e.get("f1_sem"), "f0": e.get("f0_sem"), "f2": e.get("f2_sem")}.get(key)
+            if sem is not None:
+                sem_p = np.asarray(sem, dtype=float)[mask]
+                if np.isfinite(sem_p).any():
+                    ex = np.log10(xp) if use_log_x else xp
+                    err = pg.ErrorBarItem(x=ex, y=yp, height=2 * np.nan_to_num(sem_p),
+                                          pen=pg.mkPen(col, width=1))
+                    self.cell_plot.addItem(err)
 
-            if self.fit_chk.isChecked() and e["responsive"]:
+            # F2/F1 nonlinearity index at peak contrast (Y-like vs X-like)
+            f1_top = float(e["f1"][-1]) if len(e.get("f1", [])) else np.nan
+            f2_top = float(e["f2"][-1]) if len(e.get("f2", [])) else np.nan
+            if np.isfinite(f1_top) and np.isfinite(f2_top) and f1_top > 1e-3:
+                nl_ratios.append(f2_top / f1_top)
+
+            if self.fit_chk.isChecked() and is_resp:
                 fit = contrast_calc.fit_naka_rushton(x, y)
                 if fit is not None:
-                    xf = np.linspace(float(x.min()), float(x.max()), 100)
+                    x_lo = float(xp.min()) if use_log_x else float(x.min())
+                    xf = (
+                        np.geomspace(max(x_lo, 1e-4), float(x.max()), 100)
+                        if use_log_x and x.max() > 0
+                        else np.linspace(float(x.min()), float(x.max()), 100)
+                    )
                     self.cell_plot.plot(
                         xf, contrast_calc.naka_rushton(xf, fit["r_max"], fit["c50"],
                                                        fit["n"], fit["offset"]),
@@ -280,8 +326,10 @@ class ContrastPanel(QWidget):
                     flag = "*" if fit["c50_at_bound"] else ""
                     bits.append(f"{label}: c50={fit['c50']:.2f}{flag}")
 
-        n_resp = sum(1 for e in entries.values() if e["responsive"])
+        n_resp = sum(1 for e in entries.values() if self._entry_responsive(e, key))
         summary = f"<b>Cell {cid}:</b> responds at {n_resp}/{len(entries)} levels"
+        if nl_ratios:
+            summary += f" &nbsp; F2/F1={float(np.nanmedian(nl_ratios)):.2f}"
         if bits:
             summary += " &nbsp; " + ", ".join(bits)
         if any("*" in b for b in bits):
@@ -298,38 +346,72 @@ class ContrastPanel(QWidget):
         if not ids:
             self.group_plot.setTitle("Group mean — select a folder in the tree")
             self.count_plot.setTitle("Responsive cells per light level")
+            self.count_plot.getAxis("bottom").setTicks([[]])
             return
+
+        # Support unsplit files whose only key is 'all'
+        eff_levels = list(levels)
+        if not eff_levels:
+            for cid in ids:
+                sample = dm.get_contrast_data_for_cluster(cid)
+                if sample:
+                    eff_levels = self._effective_levels(levels, sample)
+                    break
 
         self.group_plot.setTitle(f"Group mean ({len(ids)} cells)")
         per_level_counts, tick_labels = [], []
-        for i, (run, label) in enumerate(levels):
-            stack, n_resp = [], 0
+        for i, (run, label) in enumerate(eff_levels):
+            stack, x_ref, n_resp = [], None, 0
             for cid in ids:
-                entries = dm.get_contrast_data_for_cluster(cid, run=run)
+                entries = dm.get_contrast_data_for_cluster(cid, run=None if run == "all" else run)
                 e = (entries or {}).get(run)
                 if e is None:
                     continue
-                if e["responsive"]:
+                if self._entry_responsive(e, key):
                     n_resp += 1
-                    stack.append(e[key])
+                    y_vals = np.asarray(e[key], dtype=float)
+                    if x_ref is None:
+                        x_ref = np.asarray(e["contrasts"], dtype=float)
+                        stack.append(y_vals)
+                    elif len(y_vals) == len(x_ref):
+                        stack.append(y_vals)
             per_level_counts.append(n_resp)
             tick_labels.append((i, f"{label}\n{n_resp}/{len(ids)}"))
 
-            if not stack:
+            if not stack or x_ref is None:
                 continue
             arr = np.vstack(stack)
             mean = np.nanmean(arr, axis=0)
             sem = (np.nanstd(arr, axis=0, ddof=1) / np.sqrt(arr.shape[0])
                    if arr.shape[0] > 1 else np.zeros_like(mean))
-            x = dm.get_contrast_data_for_cluster(ids[0], run=run)
-            x = x[run]["contrasts"] if x else np.arange(len(mean))
             col = self._level_color(i)
-            self.group_plot.plot(x, mean, pen=pg.mkPen(col, width=2), symbol="o",
+            use_log_x = hasattr(self, "log_x_chk") and self.log_x_chk.isChecked()
+            gmask = (x_ref > 0) if use_log_x else np.ones(len(x_ref), dtype=bool)
+            gx, gm, gs = x_ref[gmask], mean[gmask], sem[gmask]
+            if not gx.size:
+                continue
+            self.group_plot.plot(gx, gm, pen=pg.mkPen(col, width=2), symbol="o",
                                  symbolSize=5, symbolBrush=col, symbolPen=None)
-            if np.isfinite(sem).any():
+            if np.isfinite(gs).any():
+                ex = np.log10(gx) if use_log_x else gx
                 self.group_plot.addItem(pg.ErrorBarItem(
-                    x=x, y=mean, height=2 * np.nan_to_num(sem),
+                    x=ex, y=gm, height=2 * np.nan_to_num(gs),
                     pen=pg.mkPen(col, width=1)))
+            if self.fit_chk.isChecked():
+                gfit = contrast_calc.fit_naka_rushton(x_ref, mean)
+                if gfit is not None:
+                    xf = (
+                        np.geomspace(max(float(gx.min()), 1e-4), float(x_ref.max()), 100)
+                        if use_log_x and x_ref.max() > 0
+                        else np.linspace(float(x_ref.min()), float(x_ref.max()), 100)
+                    )
+                    self.group_plot.plot(
+                        xf,
+                        contrast_calc.naka_rushton(
+                            xf, gfit["r_max"], gfit["c50"], gfit["n"], gfit["offset"]
+                        ),
+                        pen=pg.mkPen(col, width=1, style=Qt.DotLine),
+                    )
 
         # Only cells with a measurable response contribute to the means above,
         # so the counts are needed to read them: a confident-looking curve over

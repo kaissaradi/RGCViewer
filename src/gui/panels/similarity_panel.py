@@ -175,7 +175,9 @@ class SimilarityPanel(QWidget):
             "n_spikes": "# Spikes",
             "status": "Status",
             "set": "Set",
+            "template_sim": "Sim.",
             "similarity": "Sim.",
+            "distance_um": "Dist.",
             "distance": "Dist.",
             "potential_dups": "Dup?",
             "KSLabel": "KS Label",
@@ -212,7 +214,9 @@ class SimilarityPanel(QWidget):
         ORDERED_COLS = [
             "cluster_id",
             "best_chan",
+            "template_sim",
             "similarity",
+            "distance_um",
             "distance",
             "potential_dups",
             "n_spikes",
@@ -232,8 +236,12 @@ class SimilarityPanel(QWidget):
             if current_visual != target_visual:
                 header.moveSection(current_visual, target_visual)
 
-        # Compress columns to minimum width based on contents
-        self.table.resizeColumnsToContents()
+        # Size columns once per column layout instead of scanning hundreds of
+        # rows with QFontMetrics on every single cell click.
+        col_sig = tuple(visual_order)
+        if getattr(self, "_cols_sized_sig", None) != col_sig:
+            self.table.resizeColumnsToContents()
+            self._cols_sized_sig = col_sig
 
         # Manage selection connections
         try:
@@ -247,7 +255,8 @@ class SimilarityPanel(QWidget):
 
     def _on_selection_changed(self):
         """Emit the list of selected cluster IDs."""
-        indexes = self.table.selectionModel().selectedRows()
+        sel_model = self.table.selectionModel()
+        indexes = sel_model.selectedRows() if sel_model is not None else []
         if self.similarity_model is not None:
             selected_ids = [
                 self.similarity_model._dataframe.iloc[idx.row()]["cluster_id"]
@@ -303,10 +312,14 @@ class SimilarityPanel(QWidget):
 
     def _mark_status(self, status):
         """Emit the selected clusters along with main cluster ID as a duplicate group."""
-        indexes = self.table.selectionModel().selectedRows()
         if self.similarity_model is None:
             logger.error("Similarity model is not set")
             return
+        if self.main_cluster_id is None:
+            logger.warning("Cannot mark status: no main cluster selected")
+            return
+        sel_model = self.table.selectionModel()
+        indexes = sel_model.selectedRows() if sel_model is not None else []
 
         # If status is Clean, only apply to main cluster.
         if status == "Clean":
@@ -315,6 +328,7 @@ class SimilarityPanel(QWidget):
             selected_ids = [
                 self.similarity_model._dataframe.iloc[idx.row()]["cluster_id"]
                 for idx in indexes
+                if 0 <= idx.row() < len(self.similarity_model._dataframe)
             ]
             selected_ids.append(self.main_cluster_id)
 
@@ -322,9 +336,21 @@ class SimilarityPanel(QWidget):
         dm = self.main_window.data_manager
         dm.update_and_export_status(selected_ids, status=status)
 
-        # Refresh both similarity and main views
-        self.main_window.main_cluster_model.refresh_view()
+        # Keep cached similarity DataFrame and caches in sync with the new status
+        sim_df = self.similarity_model._dataframe
+        if "status" in sim_df.columns and "cluster_id" in sim_df.columns:
+            sim_df.loc[sim_df["cluster_id"].isin(selected_ids), "status"] = status
+        if hasattr(dm, "mea_sim_cache") and isinstance(dm.mea_sim_cache, dict):
+            dm.mea_sim_cache.clear()
+        if hasattr(dm, "vision_sim_cache") and isinstance(dm.vision_sim_cache, dict):
+            dm.vision_sim_cache.clear()
+
+        # Refresh both similarity, main table, and tree views
+        if getattr(self.main_window, "main_cluster_model", None) is not None:
+            self.main_window.main_cluster_model.refresh_view()
         self.similarity_model.refresh_view()
+        if hasattr(self.main_window, "_update_tree_view_duplicate_highlight"):
+            self.main_window._update_tree_view_duplicate_highlight()
 
         self.main_window.status_bar.showMessage(
             f"Marked {len(selected_ids)} clusters as {status} and saved to file.", 3000
@@ -371,37 +397,13 @@ class SimilarityPanel(QWidget):
                 # Add any custom columns that are useful for display if not
                 # already present
                 if similarity_df is not None and not similarity_df.empty:
-                    # Add n_spikes, status, and best_chan from main cluster_df for
-                    # consistency
+                    # Add n_spikes, status, set, and best_chan from main cluster_df
+                    # when present (Vision-only mode omits 'set').
                     cluster_df = dm.cluster_df
-                    if "n_spikes" not in similarity_df.columns:
-                        n_spikes_map = dict(
-                            zip(cluster_df["cluster_id"], cluster_df["n_spikes"])
-                        )
-                        similarity_df["n_spikes"] = similarity_df["cluster_id"].map(
-                            n_spikes_map
-                        )
-
-                    if "status" not in similarity_df.columns:
-                        status_map = dict(
-                            zip(cluster_df["cluster_id"], cluster_df["status"])
-                        )
-                        similarity_df["status"] = similarity_df["cluster_id"].map(
-                            status_map
-                        )
-
-                    if "set" not in similarity_df.columns:
-                        set_map = dict(zip(cluster_df["cluster_id"], cluster_df["set"]))
-                        similarity_df["set"] = similarity_df["cluster_id"].map(set_map)
-
-                    # --- NEW: Inject Best Channel ---
-                    if "best_chan" not in similarity_df.columns:
-                        chan_map = dict(
-                            zip(cluster_df["cluster_id"], cluster_df["best_chan"])
-                        )
-                        similarity_df["best_chan"] = similarity_df["cluster_id"].map(
-                            chan_map
-                        )
+                    for col in ("n_spikes", "status", "set", "best_chan"):
+                        if col not in similarity_df.columns and col in cluster_df.columns:
+                            col_map = dict(zip(cluster_df["cluster_id"], cluster_df[col]))
+                            similarity_df[col] = similarity_df["cluster_id"].map(col_map)
 
             elif self.current_source == "vision":
                 # Check if vision data is available

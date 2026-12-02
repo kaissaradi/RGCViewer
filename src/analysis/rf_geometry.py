@@ -117,16 +117,19 @@ def fit_from_sta(sta, min_snr=STA_FIT_MIN_SNR):
         return None
     if not chans or chans[0].ndim != 3:
         return None
-    energy = [float(np.sum((c - np.median(c)) ** 2)) for c in chans]
-    ch = chans[int(np.argmax(energy))]
+    energy = []
+    for c in chans:
+        fin = c[np.isfinite(c)]
+        energy.append(float(np.sum((fin - np.median(fin)) ** 2)) if fin.size else 0.0)
+    ch = np.nan_to_num(chans[int(np.argmax(energy))], nan=0.0)
     ch = ch - np.median(ch)
     noise = 1.4826 * float(np.median(np.abs(ch)))
-    if not np.isfinite(noise) or noise <= 0:
+    if not np.isfinite(noise) or noise < 0:
         return None
     flat = int(np.argmax(np.abs(ch)))
     row_p, col_p, frame = np.unravel_index(flat, ch.shape)
     peak = float(ch[row_p, col_p, frame])
-    if abs(peak) < min_snr * noise:
+    if abs(peak) <= 0 or (noise > 0 and abs(peak) < min_snr * noise):
         return None
     img = ch[:, :, frame] * np.sign(peak)
     h, w = img.shape

@@ -12,11 +12,10 @@ tuning to show. This view shows what it does measure:
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 import numpy as np
 import pyqtgraph as pg
-from qtpy.QtCore import Qt
 from qtpy.QtGui import QColor
 from qtpy.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
@@ -114,7 +113,9 @@ class SpatialTuningView(QWidget):
             self.curve_plot.getAxis("bottom").setTicks(
                 [[(float(np.log10(v)), f"{v:g}") for v in periods], []])
         for k, (tf, pts) in enumerate(curves.items()):
-            colour = categorical(k if k % 12 != 2 else k + 1, c)
+            # Skip index 2 (red, reserved elsewhere) without colliding k=2 with k=3
+            c_idx = k if k < 2 else k + 1
+            colour = categorical(c_idx, c)
             x = np.array([p[0] for p in pts])
             y = np.array([p[1] for p in pts])
             sd = np.array([p[2] for p in pts])
@@ -160,7 +161,7 @@ class SpatialTuningView(QWidget):
         region.setZValue(-10)
         self.raster_plot.addItem(region)
         tfs = sorted({k[1] for k in keys})
-        colour_of = {tf: categorical(i if i % 12 != 2 else i + 1, c) for i, tf in enumerate(tfs)}
+        colour_of = {tf: categorical(i if i < 2 else i + 1, c) for i, tf in enumerate(tfs)}
         for tf in tfs:
             xs, ys = [], []
             for r, (t, key) in enumerate(zip(rows, keys)):

@@ -28,13 +28,8 @@ from qtpy.QtGui import QCursor, QColor, QPalette
 from qtpy.QtCore import QThread, Signal, Qt
 from typing import TYPE_CHECKING, Optional, List
 
-from .live_selectors import (
-    LiveLassoSelector,
-    LiveRectangleSelector,
-    make_lasso_selector,
-    make_rect_selector,
-    retire,
-)
+from .live_selectors import LiveLassoSelector, LiveRectangleSelector  # noqa: F401
+from .live_selectors import make_lasso_selector, make_rect_selector, retire
 from .rf_map_widget import RFMapWidget
 from .trace_stack_widget import TraceStackWidget
 from .view_toggles import PopulationViewToggles
@@ -126,34 +121,34 @@ def dialog_stylesheet(palette=None):
     p = palette or PALETTE
     return f"""
 QDialog {{
-    background-color: {PALETTE["bg"]};
-    color: {PALETTE["text_primary"]};
+    background-color: {p["bg"]};
+    color: {p["text_primary"]};
 }}
 
 QLabel#status_label {{
-    color: {PALETTE["text_muted"]};
+    color: {p["text_muted"]};
     font-size: 13px;
     letter-spacing: 0.04em;
     padding: 6px 0;
 }}
 
 QProgressBar {{
-    background-color: {PALETTE["progress_bg"]};
-    border: 1px solid {PALETTE["border"]};
+    background-color: {p["progress_bg"]};
+    border: 1px solid {p["border"]};
     border-radius: 4px;
     height: 6px;
     text-align: center;
     color: transparent;
 }}
 QProgressBar::chunk {{
-    background-color: {PALETTE["progress_fg"]};
+    background-color: {p["progress_fg"]};
     border-radius: 4px;
 }}
 
 QMenu {{
-    background-color: {PALETTE["surface"]};
-    color: {PALETTE["text_primary"]};
-    border: 1px solid {PALETTE["border"]};
+    background-color: {p["surface"]};
+    color: {p["text_primary"]};
+    border: 1px solid {p["border"]};
     border-radius: 6px;
     padding: 4px 0;
     font-size: 12px;
@@ -163,14 +158,14 @@ QMenu::item {{
     border-radius: 3px;
 }}
 QMenu::item:selected {{
-    background-color: {PALETTE["accent"]};
+    background-color: {p["accent"]};
     color: #ffffff;
 }}
 
 QPushButton#tool_btn {{
-    background-color: {PALETTE["btn_inactive"]};
-    color: {PALETTE["text_muted"]};
-    border: 1px solid {PALETTE["border"]};
+    background-color: {p["btn_inactive"]};
+    color: {p["text_muted"]};
+    border: 1px solid {p["border"]};
     border-radius: 5px;
     padding: 4px 14px;
     font-size: 12px;
@@ -178,44 +173,44 @@ QPushButton#tool_btn {{
     min-width: 80px;
 }}
 QPushButton#tool_btn:hover {{
-    background-color: {PALETTE["border"]};
-    color: {PALETTE["text_primary"]};
+    background-color: {p["border"]};
+    color: {p["text_primary"]};
 }}
 QPushButton#tool_btn[active="true"] {{
-    background-color: {PALETTE["btn_active"]};
+    background-color: {p["btn_active"]};
     color: #ffffff;
-    border-color: {PALETTE["btn_active"]};
+    border-color: {p["btn_active"]};
 }}
 
 QWidget#sel_panel {{
-    background-color: {PALETTE["surface"]};
-    border: 1px solid {PALETTE["border"]};
+    background-color: {p["surface"]};
+    border: 1px solid {p["border"]};
     border-radius: 6px;
 }}
 QWidget#sel_panel[armed="true"] {{
-    border-color: {PALETTE["highlight"]};
+    border-color: {p["highlight"]};
 }}
 
 QLabel#sel_heading {{
-    color: {PALETTE["text_muted"]};
+    color: {p["text_muted"]};
     font-size: 10px;
     font-weight: 600;
     letter-spacing: 0.12em;
 }}
 QLabel#sel_count {{
-    color: {PALETTE["text_muted"]};
+    color: {p["text_muted"]};
     font-size: 12px;
 }}
 QLabel#sel_count[armed="true"] {{
-    color: {PALETTE["highlight"]};
+    color: {p["highlight"]};
     font-size: 14px;
     font-weight: 600;
 }}
 
 QPushButton#primary_btn {{
-    background-color: {PALETTE["accent"]};
+    background-color: {p["accent"]};
     color: #ffffff;
-    border: 1px solid {PALETTE["accent"]};
+    border: 1px solid {p["accent"]};
     border-radius: 5px;
     padding: 6px 12px;
     font-size: 12px;
@@ -225,55 +220,55 @@ QPushButton#primary_btn:hover {{
     background-color: #6ba1f9;
 }}
 QPushButton#primary_btn:disabled {{
-    background-color: {PALETTE["btn_inactive"]};
-    border-color: {PALETTE["border"]};
-    color: {PALETTE["text_muted"]};
+    background-color: {p["btn_inactive"]};
+    border-color: {p["border"]};
+    color: {p["text_muted"]};
 }}
 
 /* The axis pickers and the n selector are the only combos in this dialog and
    would otherwise render in the platform's light default against a dark
    panel. */
 QComboBox {{
-    background-color: {PALETTE["btn_inactive"]};
-    color: {PALETTE["text_primary"]};
-    border: 1px solid {PALETTE["border"]};
+    background-color: {p["btn_inactive"]};
+    color: {p["text_primary"]};
+    border: 1px solid {p["border"]};
     border-radius: 4px;
     padding: 3px 8px;
     font-size: 11px;
 }}
 QComboBox:hover {{
-    border-color: {PALETTE["text_muted"]};
+    border-color: {p["text_muted"]};
 }}
 QComboBox::drop-down {{
     border: none;
     width: 16px;
 }}
 QComboBox QAbstractItemView {{
-    background-color: {PALETTE["surface"]};
-    color: {PALETTE["text_primary"]};
-    border: 1px solid {PALETTE["border"]};
-    selection-background-color: {PALETTE["accent"]};
+    background-color: {p["surface"]};
+    color: {p["text_primary"]};
+    border: 1px solid {p["border"]};
+    selection-background-color: {p["accent"]};
     selection-color: #ffffff;
 }}
 QCheckBox {{
-    color: {PALETTE["text_muted"]};
+    color: {p["text_muted"]};
     font-size: 11px;
 }}
 
 QPushButton#ghost_btn {{
     background-color: transparent;
-    color: {PALETTE["text_muted"]};
-    border: 1px solid {PALETTE["border"]};
+    color: {p["text_muted"]};
+    border: 1px solid {p["border"]};
     border-radius: 5px;
     padding: 6px 12px;
     font-size: 12px;
 }}
 QPushButton#ghost_btn:hover {{
-    color: {PALETTE["text_primary"]};
-    border-color: {PALETTE["text_muted"]};
+    color: {p["text_primary"]};
+    border-color: {p["text_muted"]};
 }}
 QPushButton#ghost_btn:disabled {{
-    color: {PALETTE["border"]};
+    color: {p["border"]};
 }}
 """
 
@@ -308,19 +303,27 @@ class FeatureAnalysisWorker(QThread):
         self.cluster_ids = cluster_ids
         self.include_contrast = include_contrast
         self.is_running = True
+        import threading
+        self._stop_event = threading.Event()
 
     def run(self):
         try:
             total = len(self.cluster_ids)
             self.progress.emit(f"Ensuring physics cache for {total} clusters...", 0)
 
-            self.data_manager.ensure_physics_cache(self.cluster_ids)
+            self.data_manager.ensure_physics_cache(
+                self.cluster_ids, stop_event=self._stop_event
+            )
+            if not self.is_running or self._stop_event.is_set():
+                return
 
             self.progress.emit(f"Extracting features for {total} clusters...", 10)
 
             feature_matrix, valid_ids, metadata = (
                 self.data_manager.get_physics_feature_matrix(self.cluster_ids)
             )
+            if not self.is_running or self._stop_event.is_set():
+                return
 
             # The catalogue is built first and independently, because the
             # legacy matrix above requires BOTH an STA time course and an ACG
@@ -339,6 +342,8 @@ class FeatureAnalysisWorker(QThread):
             except Exception:
                 logger.warning("Feature catalogue failed; falling back to the "
                                "fixed panels", exc_info=True)
+            if not self.is_running or self._stop_event.is_set():
+                return
 
             if len(valid_ids) == 0:
                 if not catalog or not cat_ids:
@@ -368,7 +373,8 @@ class FeatureAnalysisWorker(QThread):
                 "cluster_ids": valid_ids,
                 "temporal_pca": _pad3(tc_pca_block),
                 "acg_pca": _pad3(acg_pca_block),
-                "rf_diameter": np.sqrt(np.array(metadata["RF Area"]) / np.pi),
+                # 2 * sqrt(area / pi) = 2 * sqrt(sx * sy) = 2σ diameter (was 1σ radius!)
+                "rf_diameter": 2.0 * np.sqrt(np.clip(np.array(metadata["RF Area"], dtype=float), 0.0, None) / np.pi),
                 "time_to_peak": np.array(metadata["Time to Peak"]),
             }
 
@@ -440,6 +446,8 @@ class FeatureAnalysisWorker(QThread):
 
     def stop(self):
         self.is_running = False
+        if hasattr(self, "_stop_event"):
+            self._stop_event.set()
 
 
 # ──────────────────────────────────────────────────────────────────────────────

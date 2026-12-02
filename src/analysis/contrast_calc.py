@@ -70,18 +70,24 @@ def cycle_metrics(spike_times_ms, window, tf_hz, bin_ms=PSTH_BIN_MS):
     Y-like from X-like cells).
     """
     t0, t1 = window
-    edges = np.arange(t0, t1 + bin_ms, bin_ms)
+    if t1 <= t0 or bin_ms <= 0:
+        return np.nan, np.nan, np.nan
+    n_bins = int(np.floor((t1 - t0) / bin_ms))
+    if n_bins < 4:
+        return np.nan, np.nan, np.nan
+    edges = t0 + np.arange(n_bins + 1, dtype=float) * bin_ms
     counts, _ = np.histogram(np.asarray(spike_times_ms, dtype=float), bins=edges)
     rate = counts / (bin_ms / 1000.0)
     n = len(rate)
-    if n < 4:
-        return np.nan, np.nan, np.nan
     f0 = float(rate.mean())
     spec = np.fft.rfft(rate - f0)
     freqs = np.fft.rfftfreq(n, d=bin_ms / 1000.0)
-    k1 = int(np.argmin(np.abs(freqs - tf_hz)))
-    k2 = int(np.argmin(np.abs(freqs - 2.0 * tf_hz)))
-    return f0, float(2 * np.abs(spec[k1]) / n), float(2 * np.abs(spec[k2]) / n)
+    nyquist = float(freqs[-1])
+    k1 = int(np.argmin(np.abs(freqs - tf_hz))) if tf_hz <= nyquist else None
+    k2 = int(np.argmin(np.abs(freqs - 2.0 * tf_hz))) if 2.0 * tf_hz <= nyquist else None
+    f1_val = float(2 * np.abs(spec[k1]) / n) if k1 is not None else np.nan
+    f2_val = float(2 * np.abs(spec[k2]) / n) if k2 is not None else np.nan
+    return f0, f1_val, f2_val
 
 
 def contrast_response(trials, trial_parameters, trial_range=None, bin_ms=PSTH_BIN_MS):
@@ -110,6 +116,8 @@ def contrast_response(trials, trial_parameters, trial_range=None, bin_ms=PSTH_BI
     by_c = {}
     for i in idx:
         c = float(trial_parameters[i].get("contrast", np.nan))
+        if not np.isfinite(c):
+            continue
         by_c.setdefault(c, []).append(i)
     contrasts = sorted(by_c)
     if not contrasts:
@@ -117,33 +125,47 @@ def contrast_response(trials, trial_parameters, trial_range=None, bin_ms=PSTH_BI
 
     n_c = len(contrasts)
     f0 = np.full(n_c, np.nan); f1 = np.full(n_c, np.nan); f2 = np.full(n_c, np.nan)
-    f1_sem = np.full(n_c, np.nan); f0_sem = np.full(n_c, np.nan)
+    f1_sem = np.full(n_c, np.nan); f0_sem = np.full(n_c, np.nan); f2_sem = np.full(n_c, np.nan)
     n_reps = np.zeros(n_c, dtype=int)
     for j, c in enumerate(contrasts):
         vals = np.array([cycle_metrics(trials[i], window, tf, bin_ms) for i in by_c[c]])
-        vals = vals[np.all(np.isfinite(vals), axis=1)] if vals.size else vals
+        # Keep rows where F0 and F1 are finite (F2 may be NaN if 2*tf > Nyquist)
+        if vals.size:
+            vals = vals[np.isfinite(vals[:, 0]) & np.isfinite(vals[:, 1])]
         if not len(vals):
             continue
         n_reps[j] = len(vals)
-        f0[j], f1[j], f2[j] = vals.mean(axis=0)
+        f0[j] = float(np.nanmean(vals[:, 0]))
+        f1[j] = float(np.nanmean(vals[:, 1]))
+        f2[j] = float(np.nanmean(vals[:, 2])) if np.isfinite(vals[:, 2]).any() else np.nan
         if len(vals) > 1:
-            f0_sem[j] = vals[:, 0].std(ddof=1) / np.sqrt(len(vals))
-            f1_sem[j] = vals[:, 1].std(ddof=1) / np.sqrt(len(vals))
+            f0_sem[j] = float(np.nanstd(vals[:, 0], ddof=1) / np.sqrt(len(vals)))
+            f1_sem[j] = float(np.nanstd(vals[:, 1], ddof=1) / np.sqrt(len(vals)))
+            if np.isfinite(vals[:, 2]).sum() > 1:
+                f2_sem[j] = float(
+                    np.nanstd(vals[:, 2], ddof=1) / np.sqrt(np.isfinite(vals[:, 2]).sum())
+                )
+
+    def _is_resp(arr):
+        blank_v = arr[0] if contrasts[0] == 0.0 else np.nan
+        top_v = arr[-1]
+        if np.isfinite(blank_v):
+            return bool(np.isfinite(top_v) and top_v > RESPONSE_RATIO * blank_v + RESPONSE_FLOOR_HZ)
+        return bool(np.isfinite(top_v) and top_v > RESPONSE_FLOOR_HZ)
 
     blank = f1[0] if contrasts[0] == 0.0 else np.nan
-    top = f1[-1]
-    if np.isfinite(blank):
-        responsive = bool(top > RESPONSE_RATIO * blank + RESPONSE_FLOOR_HZ)
-    else:
-        # No blank condition in this run — fall back to an absolute floor.
-        responsive = bool(np.isfinite(top) and top > RESPONSE_FLOOR_HZ)
+    responsive_f1 = _is_resp(f1)
+    responsive_f2 = _is_resp(f2)
+    responsive_f0 = _is_resp(f0)
+    responsive = responsive_f1
 
     return {
         "contrasts": np.array(contrasts, dtype=float),
         "f0": f0, "f1": f1, "f2": f2,
-        "f0_sem": f0_sem, "f1_sem": f1_sem,
+        "f0_sem": f0_sem, "f1_sem": f1_sem, "f2_sem": f2_sem,
         "n_repeats": n_reps,
         "responsive": responsive,
+        "responsive_by_measure": {"f1": responsive_f1, "f2": responsive_f2, "f0": responsive_f0},
         "blank_f1": float(blank) if np.isfinite(blank) else np.nan,
         "temporal_frequency": tf,
         "bar_width": p0.get("barWidth"),
@@ -178,11 +200,14 @@ def fit_naka_rushton(contrasts, response):
         return None
     try:
         from scipy.optimize import curve_fit
-        c_max = float(c.max()) or 1.0
-        p0 = [float(np.ptp(r)), max(float(c_max) / 2, 1e-3), 2.0, float(r.min())]
+        c_max = float(c.max())
+        if c_max <= 0:
+            return None
+        c_lo = min(1e-3, c_max * 0.01)
+        p0 = [float(np.ptp(r)), max(float(c_max) / 2, c_lo), 2.0, max(0.0, float(r.min()))]
         popt, _ = curve_fit(
             naka_rushton, c, r, p0=p0, maxfev=20000,
-            bounds=([0.0, 1e-3, 0.5, -np.inf], [np.inf, c_max, 10.0, np.inf]),
+            bounds=([0.0, c_lo, 0.5, 0.0], [np.inf, c_max, 10.0, np.inf]),
         )
     except Exception:
         return None

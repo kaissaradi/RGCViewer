@@ -132,7 +132,8 @@ def list_runs(prep_dir: Path, current: Optional[Path] = None) -> List[RunInfo]:
             out.append(run)
         for n in sorted(names):
             d2 = d1 / n
-            if n.startswith(".") or "." in n or not d2.is_dir():
+            # Allow dotted sorter directories such as kilosort2.5 (only skip dotfiles)
+            if n.startswith(".") or not d2.is_dir():
                 continue
             run = _run_at(d2, _listdir(d2), prep_dir, seq_names, current)
             if run is not None:

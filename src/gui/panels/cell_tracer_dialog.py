@@ -422,7 +422,7 @@ class CellTracerDialog(QDialog):
             and ei_panel._overlay_extent_um is not None
         ):
             xl, xr, yb, yt = ei_panel._overlay_extent_um
-            self._ax.imshow(
+            im = self._ax.imshow(
                 ei_panel._overlay_image_rgba,
                 aspect="equal",
                 origin="upper",
@@ -431,6 +431,13 @@ class CellTracerDialog(QDialog):
                 interpolation="bilinear",
                 zorder=0,
             )
+            # Match screen-aligned electrode orientation so photo & lasso stay registered
+            from .. import array_orientation
+            mat = array_orientation.display_matrix(
+                getattr(ei_panel.main_window, "data_manager", None)
+            )
+            if mat is not None:
+                im.set_transform(array_orientation.mpl_transform(self._ax, mat))
         else:
             self._ax.text(
                 0.5,
@@ -698,15 +705,20 @@ class CellTracerDialog(QDialog):
         except ValueError:
             return
         self.cluster_selected.emit(cid)
-        # Also reflect in the EI panel directly if accessible
-        if self.ei_panel is not None and hasattr(self.ei_panel, "main_window"):
+        # Also reflect in MainWindow directly if cluster_selected wasn't connected
+        if (
+            self.ei_panel is not None
+            and hasattr(self.ei_panel, "main_window")
+            and self.receivers(self.cluster_selected) == 0
+        ):
             mw = self.ei_panel.main_window
-            if hasattr(mw, "_select_cluster_by_id"):
-                mw._select_cluster_by_id(cid)
+            if hasattr(mw, "focus_cluster"):
+                mw.focus_cluster(cid)
 
     def _on_table_selection_changed(self):
         """Single-click: paint the selected cluster's EI waveforms on the canvas."""
-        rows = self._table.selectionModel().selectedRows()
+        sel_model = self._table.selectionModel()
+        rows = sel_model.selectedRows() if sel_model is not None else []
         if not rows:
             return
         cid_item = self._table.item(rows[0].row(), 0)

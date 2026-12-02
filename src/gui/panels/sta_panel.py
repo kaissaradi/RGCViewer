@@ -55,6 +55,13 @@ _MODE_SPACETIME = "Space–time"
 _MODES = [_MODE_STIMULUS, _MODE_HEATMAP, _MODE_SPACETIME]
 
 
+class _ComboBoxNoWheel(QComboBox):
+    """QComboBox that ignores accidental mouse-wheel scrolling."""
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
 def stimulus_frame(cube_frame: np.ndarray, absmax: float) -> np.ndarray:
     """Map a signed (H, W, 3) STA frame to [0, 1] display values.
 
@@ -97,6 +104,7 @@ class _MetricsBar(QWidget):
     _TEMPORAL_FIELDS = [
         ("Polarity",        ""),          # special — coloured badge
         ("Peak (ms)",       "Peak"),
+        ("Time-to-Zero",    "t₀"),
         ("FWHM (ms)",       "FWHM"),
         ("Biphasic Index",  "BI"),
         ("SNR",             "SNR"),
@@ -263,8 +271,15 @@ class STAPanel(QWidget):
         self._absmax_all    = 0.0     # peak |STA| over all channels and frames
         self._absmax_dom    = 0.0     # peak |STA| of the dominant channel
         self._dom_idx       = 2       # 0/1/2 = R/G/B; B/W runs duplicate into all
+        self._channel_override = None # None = Dominant, else 0/1/2 (R/G/B)
+        self._ellipse_mode  = "1σ"    # "1σ" | "2σ" | "Off"
+        self._zoom_rf       = False
+        self._peak_frame    = 0
+        self._last_sta_shape = None
         self._slice_rc      = None    # (row, col) the space–time slices go through
-        self._slice_source  = ""      # "fit centre" | "peak pixel"
+        self._slice_source  = ""      # "fit centre" | "peak pixel" | "clicked"
+        self._tf_cursor_line = None   # vertical current-frame cursor on temporal filter
+        self._borrowed_run_name = None
 
         # ── cached metrics (set by _load_sta_data, read by all draw methods) ─
         self._current_metrics: dict | None = None
@@ -278,7 +293,7 @@ class STAPanel(QWidget):
 
         # Sync button text with initial view state
         if getattr(main_window, 'current_sta_view', 'rf') == 'animation':
-            self.sta_animation_button.setText("Pause")
+            self.sta_animation_button.setText("⏸  Pause")
 
     # ──────────────────────────────────────────────────────────────────────────
     # UI construction
@@ -291,6 +306,17 @@ class STAPanel(QWidget):
         root.setSpacing(0)
 
         root.addLayout(self._build_toolbar(colors), 0)
+        # Shown when displaying a borrowed STA from File ▸ Match Runs
+        self.borrow_note = QLabel("")
+        self.borrow_note.setWordWrap(True)
+        self.borrow_note.setStyleSheet(
+            f"color: {colors.get('text_secondary', '#888')};"
+            f"background: {colors.get('bg_elevated', 'transparent')};"
+            "padding: 3px 8px; font-size: 11px;"
+        )
+        self.borrow_note.hide()
+        root.addWidget(self.borrow_note, 0)
+
         # Shown when the .sta looks made from another sort (PLAN.md Q32):
         # the STA drawn is then probably another cell's.
         self.sort_warning = QLabel(
@@ -311,24 +337,28 @@ class STAPanel(QWidget):
     def _build_toolbar(self, colors) -> QHBoxLayout:
         bar = QHBoxLayout()
         bar.setContentsMargins(4, 3, 4, 3)
-        bar.setSpacing(6)
+        bar.setSpacing(5)
 
         # Frame navigation
         self.sta_frame_prev_button = QPushButton("‹")
-        self.sta_frame_prev_button.setFixedWidth(28)
-        self.sta_frame_prev_button.setToolTip("Previous frame")
+        self.sta_frame_prev_button.setFixedWidth(26)
+        self.sta_frame_prev_button.setToolTip("Previous frame (←)")
 
         self.sta_frame_slider = QSlider(Qt.Horizontal)
-        self.sta_frame_slider.setFixedWidth(180)
+        self.sta_frame_slider.setFixedWidth(150)
         self.sta_frame_slider.setMaximumHeight(22)
         self.sta_frame_slider.setToolTip("Scrub STA frames")
 
         self.sta_frame_next_button = QPushButton("›")
-        self.sta_frame_next_button.setFixedWidth(28)
-        self.sta_frame_next_button.setToolTip("Next frame")
+        self.sta_frame_next_button.setFixedWidth(26)
+        self.sta_frame_next_button.setToolTip("Next frame (→)")
+
+        self.sta_peak_button = QPushButton("Peak")
+        self.sta_peak_button.setFixedWidth(44)
+        self.sta_peak_button.setToolTip("Jump to peak-energy frame")
 
         self.sta_frame_label = QLabel("—")
-        self.sta_frame_label.setFixedWidth(68)
+        self.sta_frame_label.setMinimumWidth(92)
         self.sta_frame_label.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
         self.sta_frame_label.setStyleSheet(
             f"color: {colors.get('text_secondary','#888')}; font-size: 10px;"
@@ -337,43 +367,80 @@ class STAPanel(QWidget):
         bar.addWidget(self.sta_frame_prev_button)
         bar.addWidget(self.sta_frame_slider)
         bar.addWidget(self.sta_frame_next_button)
+        bar.addWidget(self.sta_peak_button)
         bar.addWidget(self.sta_frame_label)
 
         # Separator
-        sep = QFrame()
-        sep.setFrameShape(QFrame.VLine)
-        sep.setStyleSheet(f"color: {colors.get('border_subtle','#333')};")
-        bar.addWidget(sep)
+        self._sep1 = QFrame()
+        self._sep1.setFrameShape(QFrame.VLine)
+        self._sep1.setStyleSheet(f"color: {colors.get('border_subtle','#333')};")
+        bar.addWidget(self._sep1)
 
         # Animation controls
         self.sta_animation_button      = QPushButton("▶  Play")
         self.sta_animation_stop_button = QPushButton("■  Stop")
-        self.sta_animation_button.setFixedWidth(84)
-        self.sta_animation_stop_button.setFixedWidth(72)
+        self.sta_animation_button.setFixedWidth(74)
+        self.sta_animation_stop_button.setFixedWidth(64)
+
+        self.sta_fps_combo = _ComboBoxNoWheel()
+        self.sta_fps_combo.addItems(["5 fps", "10 fps", "20 fps"])
+        self.sta_fps_combo.setCurrentText("10 fps")
+        self.sta_fps_combo.setFixedWidth(62)
+        self.sta_fps_combo.setToolTip("Animation frame rate")
+        self.sta_fps_combo.currentTextChanged.connect(self._on_fps_changed)
 
         bar.addWidget(self.sta_animation_button)
         bar.addWidget(self.sta_animation_stop_button)
+        bar.addWidget(self.sta_fps_combo)
 
-        sep2 = QFrame()
-        sep2.setFrameShape(QFrame.VLine)
-        sep2.setStyleSheet(f"color: {colors.get('border_subtle','#333')};")
-        bar.addWidget(sep2)
+        self._sep2 = QFrame()
+        self._sep2.setFrameShape(QFrame.VLine)
+        self._sep2.setStyleSheet(f"color: {colors.get('border_subtle','#333')};")
+        bar.addWidget(self._sep2)
 
-        self.sta_mode_combo = QComboBox()
+        self.sta_mode_combo = _ComboBoxNoWheel()
         self.sta_mode_combo.addItems(_MODES)
         self.sta_mode_combo.setToolTip(
             "Stimulus: the frame as shown on the monitor (0 = gray).\n"
-            "Heatmap: dominant channel, signed, fixed ± scale.\n"
-            "Space–time: dominant channel along one row (x–t) and one\n"
-            "column (y–t) through the RF centre, against time."
+            "Heatmap: signed channel with diverging colormap.\n"
+            "Space–time: x–t and y–t slices through the RF crosshair."
         )
         self.sta_mode_combo.currentTextChanged.connect(self._on_mode_changed)
         bar.addWidget(self.sta_mode_combo)
+
+        self.sta_channel_combo = _ComboBoxNoWheel()
+        self.sta_channel_combo.addItems(["Dom", "R", "G", "B"])
+        self.sta_channel_combo.setFixedWidth(56)
+        self.sta_channel_combo.setToolTip("Channel shown in Heatmap & Space–time modes")
+        self.sta_channel_combo.currentTextChanged.connect(self._on_channel_changed)
+        bar.addWidget(self.sta_channel_combo)
+
+        self.sta_ellipse_combo = _ComboBoxNoWheel()
+        self.sta_ellipse_combo.addItems(["1σ", "2σ", "Off"])
+        self.sta_ellipse_combo.setFixedWidth(52)
+        self.sta_ellipse_combo.setToolTip("RF Gaussian contour level")
+        self.sta_ellipse_combo.currentTextChanged.connect(self._on_ellipse_mode_changed)
+        bar.addWidget(self.sta_ellipse_combo)
+
+        self.sta_zoom_rf_btn = QPushButton("Zoom RF")
+        self.sta_zoom_rf_btn.setCheckable(True)
+        self.sta_zoom_rf_btn.setChecked(False)
+        self.sta_zoom_rf_btn.setToolTip("Crop view to ±5σ around the RF centre")
+        self.sta_zoom_rf_btn.toggled.connect(self._on_zoom_rf_toggled)
+        bar.addWidget(self.sta_zoom_rf_btn)
+
+        self.sta_reset_view_btn = QPushButton("↺")
+        self.sta_reset_view_btn.setFixedWidth(26)
+        self.sta_reset_view_btn.setToolTip("Reset RF zoom to full stimulus grid")
+        self.sta_reset_view_btn.clicked.connect(self._reset_rf_view)
+        bar.addWidget(self.sta_reset_view_btn)
+
         bar.addStretch()
 
         # Wire signals
         self.sta_frame_prev_button.clicked.connect(self.prev_sta_frame)
         self.sta_frame_next_button.clicked.connect(self.next_sta_frame)
+        self.sta_peak_button.clicked.connect(self.jump_to_peak_frame)
         self.sta_frame_slider.valueChanged.connect(self.update_sta_frame_manual)
         self.sta_animation_button.clicked.connect(self.toggle_animation)
         self.sta_animation_stop_button.clicked.connect(self.stop_animation)
@@ -404,13 +471,23 @@ class STAPanel(QWidget):
         )
         self.rf_view.addItem(self.rf_ellipse_item)
 
-        # Gaussian centre dot
+        # Gaussian centre dot (theme-safe plot_peak)
         self.rf_center_item = pg.ScatterPlotItem(
             size=7,
             pen=pg.mkPen(None),
-            brush=pg.mkBrush(255, 220, 80, 220),
+            brush=pg.mkBrush(colors.get('plot_peak', '#E9B520')),
         )
         self.rf_view.addItem(self.rf_center_item)
+
+        # Interactive slice crosshair (updated when clicking any stixel)
+        ch_pen = pg.mkPen(colors.get('plot_highlight', '#4A82D6'), width=0.9, style=Qt.DotLine)
+        self._rf_crosshair_h = pg.InfiniteLine(angle=0, movable=False, pen=ch_pen)
+        self._rf_crosshair_v = pg.InfiniteLine(angle=90, movable=False, pen=ch_pen)
+        self._rf_crosshair_h.hide()
+        self._rf_crosshair_v.hide()
+        self.rf_view.addItem(self._rf_crosshair_h, ignoreBounds=True)
+        self.rf_view.addItem(self._rf_crosshair_v, ignoreBounds=True)
+        self.rf_canvas.scene().sigMouseClicked.connect(self._on_rf_scene_clicked)
 
         # Colorbar for the signed Heatmap mode. Deliberately not linked to the
         # ImageItem: a linked bar owns the image's levels and LUT, which would
@@ -450,6 +527,9 @@ class STAPanel(QWidget):
 
         # ── Temporal filter (matplotlib) ──────────────────────────────────────
         self.temporal_filter_canvas = MplCanvas(self, width=4, height=5, dpi=110)
+        self.temporal_filter_canvas.fig.canvas.mpl_connect(
+            "button_press_event", self._on_temporal_filter_clicked
+        )
         self._draw_temporal_placeholder(colors)
 
         from ..widgets.widgets import make_nav_toolbar
@@ -518,12 +598,35 @@ class STAPanel(QWidget):
             pg.mkPen(colors.get('text_primary', '#ddd'), width=1.5,
                      style=Qt.DashLine)
         )
+        self.rf_center_item.setBrush(pg.mkBrush(colors.get('plot_peak', '#E9B520')))
+        ch_pen = pg.mkPen(colors.get('plot_highlight', '#4A82D6'), width=0.9, style=Qt.DotLine)
+        self._rf_crosshair_h.setPen(ch_pen)
+        self._rf_crosshair_v.setPen(ch_pen)
+        self.sta_frame_label.setStyleSheet(
+            f"color: {colors.get('text_secondary', '#888')}; font-size: 10px;"
+        )
+        self.sort_warning.setStyleSheet(
+            f"color: {colors.get('status_mua_text', '#8A6500')};"
+            f"background: {colors.get('status_mua_bg', 'transparent')};"
+            "padding: 3px 8px; font-size: 11px;"
+        )
+        self.borrow_note.setStyleSheet(
+            f"color: {colors.get('text_secondary', '#888')};"
+            f"background: {colors.get('bg_elevated', 'transparent')};"
+            "padding: 3px 8px; font-size: 11px;"
+        )
+        for sep in (getattr(self, "_sep1", None), getattr(self, "_sep2", None)):
+            if sep is not None:
+                sep.setStyleSheet(f"color: {colors.get('border_subtle', '#333')};")
         self.temporal_filter_canvas.restyle(colors)
         self.metrics_bar.apply_theme(colors)
 
-        cluster_id = self.main_window._get_selected_cluster_id()
-        if cluster_id is not None:
-            self.update_view(cluster_id)
+        # Redraw in-place without resetting the currently scrubbed frame
+        if self.current_sta_data is not None:
+            self._draw_temporal_filter()
+            self._update_pg_image()
+        else:
+            self._draw_temporal_placeholder(colors)
 
     # ──────────────────────────────────────────────────────────────────────────
     # Public entry point
@@ -541,24 +644,44 @@ class STAPanel(QWidget):
             "None" if dm is None else "ok",
         )
 
-        if dm is None or not dm.vision_stas:
+        if dm is None:
             self._clear_all()
             return
-        self._sync_sort_warning(dm)
 
         vision_id = dm.get_vision_id_for_cluster(cluster_id)
         logger.debug("get_vision_id_for_cluster(%d) -> %s", cluster_id, vision_id)
 
-        # NOTE: There is intentionally no "unshifted ID" fallback here.
-        # If the correctly-offset vision_id (per Law 1 / get_vision_id_for_cluster)
-        # isn't in dm.vision_stas, it means Vision genuinely has no STA for this
-        # cell (e.g. it was excluded as MUA/noise during sorting). Falling back to
-        # the raw cluster_id would silently key into a DIFFERENT cell's STA data
-        # whenever that raw integer happens to coincide with another cell's vision_id.
-        # See AGENTS.md Law 1. Treat "missing" as missing — clear the panel below.
-        if vision_id not in dm.vision_stas:
+        # Native STA first; if absent, check borrowed STA from File ▸ Match Runs
+        has_native = bool(dm.vision_stas) and (vision_id in dm.vision_stas)
+        if not has_native:
+            self._sta_wanted = None
+            bridge = getattr(dm, "reference_bridge", None)
+            if bridge is not None and bridge.has_sta(vision_id):
+                sta_data = bridge.get_sta(vision_id)
+                if sta_data is not None and getattr(sta_data, "red", None) is not None:
+                    b_run = None
+                    pick = getattr(bridge, "pick", None)
+                    sub = pick(vision_id, "sta") if callable(pick) else bridge
+                    if sub is not None and getattr(sub, "ref_run_path", None):
+                        from pathlib import Path
+                        b_run = Path(str(sub.ref_run_path)).name
+                    self._borrowed_run_name = b_run or "matched run"
+                    self.borrow_note.setText(
+                        f"Borrowed STA from {self._borrowed_run_name} (File ▸ Match Runs)"
+                    )
+                    self.borrow_note.show()
+                    self.sort_warning.hide()
+                    stafit = bridge.get_stafit(vision_id)
+                    self._show_sta(cluster_id, vision_id, dm, sta_data, stafit_override=stafit)
+                    return
+            self._borrowed_run_name = None
+            self.borrow_note.hide()
             self._clear_all()
             return
+
+        self._borrowed_run_name = None
+        self.borrow_note.hide()
+        self._sync_sort_warning(dm)
 
         # A cold read over the network can take seconds (PLAN.md Q5): draw a
         # RAM hit now, read a miss in the background.
@@ -570,6 +693,9 @@ class STAPanel(QWidget):
                 return
         else:
             sta_data = stas[vision_id]    # a plain dict (tests)
+        # Cancel any stale queued request so an earlier slow read finishing
+        # later cannot overwrite this cached cell.
+        self._sta_wanted = None
         self._show_sta(cluster_id, vision_id, dm, sta_data)
 
     def _request_sta(self, cluster_id, vision_id, dm):
@@ -608,9 +734,11 @@ class STAPanel(QWidget):
             self._sta_wanted = None
             self.update_view(wanted[0])
 
-    def _show_sta(self, cluster_id, vision_id, dm, sta_data):
+    def _show_sta(self, cluster_id, vision_id, dm, sta_data, stafit_override=_UNSET):
         # Load & cache
-        if not self._load_sta_data(cluster_id, vision_id, dm, sta_data):
+        if not self._load_sta_data(
+            cluster_id, vision_id, dm, sta_data, stafit_override=stafit_override
+        ):
             # vision_stas[vision_id] returned None (corrupt byte offset, or
             # the per-cell read timed out — see LazySTADict.__getitem__).
             # That's an expected, documented possibility, not a crash.
@@ -653,18 +781,16 @@ class STAPanel(QWidget):
     # Data loading  (single call per cell selection)
     # ──────────────────────────────────────────────────────────────────────────
 
-    def _load_sta_data(self, cluster_id: int, vision_id: int, dm, sta_data=_UNSET) -> bool:
+    def _load_sta_data(
+        self, cluster_id: int, vision_id: int, dm, sta_data=_UNSET, stafit_override=_UNSET
+    ) -> bool:
         """
         Fetch sta_data, stafit, and the full metrics dict.  Results cached on
         self so every draw method reads the same objects without re-fetching.
 
         Returns False (and leaves self.current_sta_data alone) if the STA
         read failed — LazySTADict.__getitem__ deliberately returns None for
-        cells with corrupt byte offsets or reads that timed out, per its
-        documented contract ("Returning None is safe — all callers check
-        hasattr(sta_data, 'red')."). Every other caller in data_manager.py
-        already checks this; this one didn't, which is why a single bad
-        cell could silently kill the rest of the panel update.
+        cells with corrupt byte offsets or reads that timed out.
         """
         if sta_data is _UNSET:
             sta_data = dm.vision_stas[vision_id]
@@ -676,22 +802,49 @@ class STAPanel(QWidget):
             )
             return False
 
-        try:
-            stafit = dm.vision_params.get_stafit_for_cell(vision_id)
-        except Exception as exc:
-            logger.debug("get_stafit_for_cell(%d) failed: %s", vision_id, exc)
-            stafit = None
+        if stafit_override is not _UNSET:
+            stafit = stafit_override
+        else:
+            try:
+                stafit = (
+                    dm.vision_params.get_stafit_for_cell(vision_id)
+                    if dm.vision_params is not None
+                    else None
+                )
+            except Exception as exc:
+                logger.debug("get_stafit_for_cell(%d) failed: %s", vision_id, exc)
+                stafit = None
+
+        # Fallback to 2D-Gaussian STA fit when Vision .params fit is absent or unmoved (1, 1)
+        if stafit is None or rf_geometry.fit_is_unmoved(
+            getattr(stafit, "std_x", None), getattr(stafit, "std_y", None)
+        ):
+            try:
+                fallback = rf_geometry.fit_from_sta(sta_data)
+                if fallback is not None:
+                    stafit = rf_geometry.as_stafit(
+                        fallback, getattr(dm.vision_params, "runtimemovie_params", None)
+                    )
+            except Exception:
+                logger.debug("STA Gaussian fallback failed for %d", vision_id, exc_info=True)
 
         try:
             metrics = analysis_core.compute_sta_metrics(
                 sta_data, stafit, dm.vision_params, vision_id
             )
+            raw_t = (metrics or {}).get("_raw_temporal") or {}
+            tz = raw_t.get("t_zero_ms", float("nan"))
+            metrics["Time-to-Zero"] = f"{tz:.1f}" if np.isfinite(tz) else "—"
         except Exception as exc:
             logger.error("compute_sta_metrics failed for cell %d: %s", vision_id, exc)
             metrics = {}
 
         # Animation state
         n_frames = sta_data.red.shape[2]
+        sta_hw = (sta_data.red.shape[0], sta_data.red.shape[1])
+        grid_changed = sta_hw != self._last_sta_shape
+        self._last_sta_shape = sta_hw
+
         self.current_sta_data       = sta_data
         self.current_stafit         = stafit
         self._rf_params_table       = dm.vision_params
@@ -699,10 +852,12 @@ class STAPanel(QWidget):
         self.total_sta_frames       = n_frames
         self._current_metrics       = metrics
 
-        # Park the frame slider on the highest-energy frame
-        all_ch        = np.stack([sta_data.red, sta_data.green, sta_data.blue])
-        frame_energies = np.max(np.abs(all_ch), axis=(0, 1, 2))
-        peak_frame     = int(np.argmax(frame_energies))
+        # Park the frame slider on the highest-energy frame (warning-free on all-NaN STAs)
+        all_ch         = np.stack([sta_data.red, sta_data.green, sta_data.blue])
+        abs_ch         = np.nan_to_num(np.abs(all_ch), nan=0.0, posinf=0.0, neginf=0.0)
+        frame_energies = np.max(abs_ch, axis=(0, 1, 2))
+        peak_frame     = int(np.argmax(frame_energies)) if frame_energies.size else 0
+        self._peak_frame = peak_frame
         self.current_frame_index = peak_frame
 
         # One scale per movie (see module docstring), and the channel the
@@ -712,20 +867,27 @@ class STAPanel(QWidget):
         raw = (metrics or {}).get('_raw_temporal') or {}
         dom_idx = raw.get('dom_idx')
         if dom_idx not in (0, 1, 2):
-            dom_idx = int(np.argmax(np.sum(all_ch ** 2, axis=(1, 2, 3))))
+            dom_idx = int(np.argmax(np.sum(abs_ch ** 2, axis=(1, 2, 3))))
         self._dom_idx = int(dom_idx)
-        dom = all_ch[self._dom_idx]
-        self._absmax_dom = float(np.max(np.abs(dom))) if dom.size else 0.0
+        dom = all_ch[self._active_channel_idx()]
+        self._absmax_dom = float(np.max(abs_ch[self._active_channel_idx()])) if dom.size else 0.0
         self._slice_rc, self._slice_source = self._slice_centre(
             dom, peak_frame, stafit, dm.vision_params)
+        self._rf_crosshair_h.hide()
+        self._rf_crosshair_v.hide()
 
         self.sta_frame_slider.blockSignals(True)
         self.sta_frame_slider.setMinimum(0)
-        self.sta_frame_slider.setMaximum(n_frames - 1)
+        self.sta_frame_slider.setMaximum(max(n_frames - 1, 0))
         self.sta_frame_slider.setValue(peak_frame)
         self.sta_frame_slider.blockSignals(False)
         self.sta_frame_slider.setEnabled(True)
-        self.sta_frame_label.setText(f"Frame {peak_frame + 1}/{n_frames}")
+        self._update_frame_label()
+        if grid_changed:
+            # Defer autoRange until after _update_pg_image() pushes the new
+            # image; calling autoRange() while ImageItem is empty locks the
+            # ViewBox onto [-0.6, 0.6] x [-0.5, 0.5] and hides the stimulus.
+            self._needs_rf_autorange = True
 
         return True
 
@@ -774,6 +936,161 @@ class STAPanel(QWidget):
             self._draw_space_time()
         self._update_pg_image()
         self._update_rf_overlay()
+        if (
+            getattr(self, "_needs_rf_autorange", False)
+            and self._display_mode != _MODE_SPACETIME
+            and self._pg_image_item.image is not None
+        ):
+            self._needs_rf_autorange = False
+            if not self._zoom_rf:
+                self.rf_view.autoRange(padding=0.02)
+
+    def _active_channel_idx(self) -> int:
+        if self._channel_override in (0, 1, 2):
+            return int(self._channel_override)
+        return int(self._dom_idx)
+
+    def _safe_absmax_dom(self) -> float:
+        a = self._absmax_dom
+        return float(a) if (a is not None and np.isfinite(a) and a > 0) else 1.0
+
+    def _update_frame_label(self):
+        if self.total_sta_frames <= 0:
+            self.sta_frame_label.setText("—")
+            return
+        _refresh, times = self._frame_times_ms()
+        idx = self.current_frame_index
+        t_str = f" · {times[idx]:.0f} ms" if 0 <= idx < len(times) else ""
+        self.sta_frame_label.setText(f"f{idx + 1}/{self.total_sta_frames}{t_str}")
+
+    def _update_tf_cursor(self):
+        line = self._tf_cursor_line
+        if line is None:
+            return
+        _refresh, times = self._frame_times_ms()
+        idx = self.current_frame_index
+        if not (0 <= idx < len(times)):
+            return
+        line.set_xdata([times[idx], times[idx]])
+        line.set_visible(True)
+        canvas = self.temporal_filter_canvas
+        bg = getattr(self, "_tf_blit_bg", None)
+        size_sig = (canvas.width(), canvas.height())
+        if bg is not None and getattr(self, "_tf_blit_size", None) == size_sig and line.axes is not None:
+            try:
+                canvas.restore_region(bg)
+                line.axes.draw_artist(line)
+                canvas.blit(canvas.fig.bbox)
+                return
+            except Exception:
+                self._tf_blit_bg = None
+        canvas.draw_idle()
+
+    def _on_fps_changed(self, text: str):
+        fps = {"5 fps": 5, "10 fps": 10, "20 fps": 20}.get(text, 10)
+        if self.sta_animation_timer is not None:
+            self.sta_animation_timer.setInterval(max(20, int(round(1000 / fps))))
+
+    def _on_channel_changed(self, text: str):
+        self._channel_override = {"Dom": None, "R": 0, "G": 1, "B": 2}.get(text, None)
+        if self.current_sta_data is not None:
+            ch = (self.current_sta_data.red, self.current_sta_data.green,
+                  self.current_sta_data.blue)[self._active_channel_idx()]
+            m = float(np.nanmax(np.abs(ch))) if ch.size else 0.0
+            self._absmax_dom = m if np.isfinite(m) else 0.0
+            if self._display_mode == _MODE_SPACETIME:
+                self._draw_space_time()
+            self._update_pg_image()
+
+    def _on_ellipse_mode_changed(self, text: str):
+        self._ellipse_mode = text
+        self._update_rf_overlay()
+
+    def _on_zoom_rf_toggled(self, checked: bool):
+        self._zoom_rf = bool(checked)
+        self._apply_rf_zoom()
+
+    def _reset_rf_view(self):
+        self._zoom_rf = False
+        self.sta_zoom_rf_btn.blockSignals(True)
+        self.sta_zoom_rf_btn.setChecked(False)
+        self.sta_zoom_rf_btn.blockSignals(False)
+        self.rf_view.autoRange()
+
+    def _apply_rf_zoom(self):
+        if self.current_sta_data is None:
+            return
+        if not self._zoom_rf:
+            self.rf_view.autoRange()
+            return
+        stafit = self.current_stafit
+        if stafit is None:
+            return
+        fit = rf_geometry.rf_fit_from_stafit(
+            stafit, getattr(self._rf_params_table, 'runtimemovie_params', None)
+        )
+        if fit is None:
+            return
+        height = self.current_sta_data.red.shape[0]
+        cx_p, cy_p, w, h, _ang = rf_geometry.image_ellipse(fit, height)
+        rad = max(w, h, 4.0) * 2.5
+        self.rf_view.setRange(
+            xRange=(cx_p - rad, cx_p + rad),
+            yRange=(cy_p - rad, cy_p + rad),
+            padding=0.05,
+        )
+
+    def _on_rf_scene_clicked(self, event):
+        if self.current_sta_data is None or event.button() != Qt.LeftButton:
+            return
+        pt = self.rf_view.mapSceneToView(event.scenePos())
+        col, row = int(np.floor(pt.x())), int(np.floor(pt.y()))
+        h, w, _ = self.current_sta_data.red.shape
+        if not (0 <= row < h and 0 <= col < w):
+            return
+        self._slice_rc = (row, col)
+        self._slice_source = "clicked"
+        self._rf_crosshair_v.setValue(col + 0.5)
+        self._rf_crosshair_h.setValue(row + 0.5)
+        self._rf_crosshair_v.show()
+        self._rf_crosshair_h.show()
+        ch = (self.current_sta_data.red, self.current_sta_data.green,
+              self.current_sta_data.blue)[self._active_channel_idx()]
+        val = float(ch[row, col, self.current_frame_index])
+        if hasattr(self.main_window, "status_bar"):
+            self.main_window.status_bar.showMessage(
+                f"STA stixel (x={col}, y={row})  val={val:+.4f}  (Space–time crosshair updated)",
+                4000,
+            )
+        if self._display_mode == _MODE_SPACETIME:
+            self._draw_space_time()
+
+    def _on_temporal_filter_clicked(self, event):
+        if (
+            self.current_sta_data is None
+            or event.inaxes is None
+            or event.xdata is None
+            or event.button != 1
+        ):
+            return
+        _refresh, times = self._frame_times_ms()
+        if len(times) == 0:
+            return
+        frame = int(np.argmin(np.abs(times - float(event.xdata))))
+        self.sta_frame_slider.setValue(frame)
+
+    def jump_to_peak_frame(self):
+        if self.current_sta_data is None:
+            return
+        self.stop_animation()
+        self.current_frame_index = int(
+            np.clip(self._peak_frame, 0, max(self.total_sta_frames - 1, 0))
+        )
+        self.sta_frame_slider.blockSignals(True)
+        self.sta_frame_slider.setValue(self.current_frame_index)
+        self.sta_frame_slider.blockSignals(False)
+        self._update_frame_label()
+        self._update_pg_image()
 
     def _update_pg_image(self):
         """Push the current frame (or time cursor) for the active mode."""
@@ -782,6 +1099,7 @@ class STAPanel(QWidget):
             return
 
         idx = self.current_frame_index
+        self._update_tf_cursor()
         if self._display_mode == _MODE_SPACETIME:
             _refresh, times = self._frame_times_ms()
             if 0 <= idx < len(times):
@@ -791,8 +1109,8 @@ class STAPanel(QWidget):
 
         if self._display_mode == _MODE_HEATMAP:
             ch = (self.current_sta_data.red, self.current_sta_data.green,
-                  self.current_sta_data.blue)[self._dom_idx]
-            a = self._absmax_dom or 1.0
+                  self.current_sta_data.blue)[self._active_channel_idx()]
+            a = self._safe_absmax_dom()
             self._pg_image_item.setColorMap(self._cmap)
             # pyqtgraph ImageItem reads axis 0 as x, so (H, W) -> (W, H)
             self._pg_image_item.setImage(
@@ -819,10 +1137,10 @@ class STAPanel(QWidget):
             self._yt_image.clear()
             return
         ch = (self.current_sta_data.red, self.current_sta_data.green,
-              self.current_sta_data.blue)[self._dom_idx]
+              self.current_sta_data.blue)[self._active_channel_idx()]
         row, col = self._slice_rc
         xt, yt = space_time_slices(ch, row, col)
-        a = self._absmax_dom or 1.0
+        a = self._safe_absmax_dom()
         refresh, times = self._frame_times_ms()
         t_left = times[0] - refresh / 2.0
         span = refresh * len(times)
@@ -838,9 +1156,9 @@ class STAPanel(QWidget):
         self._yt_plot.autoRange()
 
     def _update_rf_overlay(self):
-        """Draw Gaussian ellipse outline and centre dot from stafit."""
+        """Draw Gaussian ellipse outline (1σ / 2σ / Off) and centre dot from stafit."""
         stafit = self.current_stafit
-        if stafit is None:
+        if stafit is None or self._ellipse_mode == "Off":
             self.rf_ellipse_item.setData([], [])
             self.rf_center_item.setData([], [])
             return
@@ -852,16 +1170,15 @@ class STAPanel(QWidget):
             self.rf_center_item.setData([], [])
             return
 
-        # The ViewBox is invertY(True) and ImageItem pixel i spans [i, i+1],
-        # so this is rf_geometry's image frame with edges on integers. The
-        # sign of the angle used to be negated here, which mirrored every
-        # ellipse about the horizontal (see rf_geometry's docstring).
         height = self.current_sta_data.red.shape[0]
         cx_p, cy_p, w, h, ang = rf_geometry.image_ellipse(fit, height)
-        x_el, y_el = rf_geometry.ellipse_outline(cx_p, cy_p, w, h, ang)
+        scale = 2.0 if self._ellipse_mode == "2σ" else 1.0
+        x_el, y_el = rf_geometry.ellipse_outline(cx_p, cy_p, w * scale, h * scale, ang)
 
         self.rf_ellipse_item.setData(x_el, y_el)
         self.rf_center_item.setData([cx_p], [cy_p])
+        if self._zoom_rf:
+            self._apply_rf_zoom()
 
     # ──────────────────────────────────────────────────────────────────────────
     # Draw: temporal filter
@@ -922,20 +1239,21 @@ class STAPanel(QWidget):
             self.temporal_filter_canvas.draw()
             return
 
-        # ── ghost traces (other channels, un-normalised, re-scaled) ───────────
+        # ── ghost traces (other channels; skip identical channels on B/W stimuli) ─
         if raw_tc.shape[1] == 3:
-            abs_max = np.max(np.abs(raw_tc))
-            if abs_max > 0:
-                tc_norm = raw_tc / abs_max
-            else:
-                tc_norm = raw_tc
-
-            for i in range(3):
-                if i == dom_idx:
-                    continue
-                ax.plot(time_axis, tc_norm[:, i],
-                        color=_CH_COLORS[i], linewidth=0.9,
-                        alpha=0.22, zorder=1)
+            is_bw = (
+                np.allclose(raw_tc[:, 0], raw_tc[:, 1], rtol=1e-4, atol=1e-6)
+                and np.allclose(raw_tc[:, 0], raw_tc[:, 2], rtol=1e-4, atol=1e-6)
+            )
+            if not is_bw:
+                abs_max = np.max(np.abs(raw_tc))
+                tc_norm = raw_tc / abs_max if abs_max > 0 else raw_tc
+                for i in range(3):
+                    if i == dom_idx:
+                        continue
+                    ax.plot(time_axis, tc_norm[:, i],
+                            color=_CH_COLORS[i], linewidth=0.9,
+                            alpha=0.28, zorder=1)
 
         # ── dominant trace ────────────────────────────────────────────────────
         ax.plot(time_axis, norm_trace,
@@ -947,29 +1265,44 @@ class STAPanel(QWidget):
         ax.set_xlim(time_axis[0], time_axis[-1])
         ax.set_ylim(-y_abs * 1.30, y_abs * 1.30)
 
+        # Theme-safe annotation colors (WCAG AA in both Dark and Light themes)
+        peak_col = colors.get('plot_peak', '#8A6500')
         # ── FWHM bracket ──────────────────────────────────────────────────────
         import math
         if not math.isnan(fwhm_ms) and not math.isnan(fwhm_t0):
             tick_h = 0.06 * np.sign(fwhm_h)           # short vertical tick
             ax.hlines(fwhm_h, fwhm_t0, fwhm_t1,
-                      colors='#f0c040', linewidth=1.8, zorder=4)
+                      colors=peak_col, linewidth=1.8, zorder=4)
             ax.vlines([fwhm_t0, fwhm_t1],
                       fwhm_h - tick_h, fwhm_h + tick_h,
-                      colors='#f0c040', linewidth=1.8, zorder=4)
+                      colors=peak_col, linewidth=1.8, zorder=4)
             ax.text((fwhm_t0 + fwhm_t1) / 2,
                     fwhm_h + 0.10 * np.sign(fwhm_h),
                     f"{fwhm_ms:.1f} ms",
                     ha='center', va='bottom' if fwhm_h > 0 else 'top',
-                    color='#f0c040', fontsize=8, zorder=5)
+                    color=peak_col, fontsize=8, zorder=5)
 
         # ── peak annotation ───────────────────────────────────────────────────
         ax.scatter([peak_ms], [peak_val],
-                   color='#f0c040', s=42, zorder=6, linewidths=0)
+                   color=peak_col, s=42, zorder=6, linewidths=0)
         y_offset = 0.13 if peak_val > 0 else -0.13
         ax.text(peak_ms, peak_val + y_offset,
                 f"{peak_ms:.0f} ms",
                 ha='center', va='bottom' if y_offset > 0 else 'top',
-                color='#f0c040', fontsize=8, zorder=6)
+                color=peak_col, fontsize=8, zorder=6)
+
+        # ── live vertical current-frame cursor (click curve to scrub!) ────────
+        _refresh, frame_times = self._frame_times_ms()
+        cur_t = (
+            float(frame_times[self.current_frame_index])
+            if 0 <= self.current_frame_index < len(frame_times)
+            else peak_ms
+        )
+        self._tf_cursor_line = ax.axvline(
+            cur_t,
+            color=colors.get('plot_highlight', '#4A82D6'),
+            linestyle='-', linewidth=1.2, alpha=0.8, zorder=5,
+        )
 
         # ── reference lines ───────────────────────────────────────────────────
         ax.axhline(0,   color=colors.get('text_secondary', '#888'),
@@ -980,9 +1313,13 @@ class STAPanel(QWidget):
                 color=colors.get('text_secondary', '#888'),
                 fontsize=7, va='top', zorder=5)
 
-        # ── ON / OFF badge (top-left corner) ─────────────────────────────────
+        # ── ON / OFF badge (top-left corner — theme-safe status colors) ───────
         polarity_str  = "OFF" if is_off else "ON"
-        polarity_color = "#d95f5f" if is_off else "#5fc45f"
+        polarity_color = (
+            colors.get('status_noise_text', '#C8322B')
+            if is_off
+            else colors.get('status_good_text', '#1F7A4D')
+        )
         ax.text(0.04, 0.96, polarity_str,
                 transform=ax.transAxes,
                 ha='left', va='top',
@@ -1010,12 +1347,30 @@ class STAPanel(QWidget):
         ax.tick_params(axis='both', labelsize=8,
                        colors=colors.get('text_secondary', '#888'))
 
-        fig.tight_layout(pad=0.6)
+        fig.subplots_adjust(left=0.11, right=0.97, top=0.92, bottom=0.19)
+        if self._tf_cursor_line is not None:
+            self._tf_cursor_line.set_visible(False)
         self.temporal_filter_canvas.draw()
+        try:
+            self._tf_blit_bg = self.temporal_filter_canvas.copy_from_bbox(fig.bbox)
+            self._tf_blit_size = (
+                self.temporal_filter_canvas.width(),
+                self.temporal_filter_canvas.height(),
+            )
+            if self._tf_cursor_line is not None:
+                self._tf_cursor_line.set_visible(True)
+                ax.draw_artist(self._tf_cursor_line)
+                self.temporal_filter_canvas.blit(fig.bbox)
+        except Exception:
+            self._tf_blit_bg = None
+            if self._tf_cursor_line is not None:
+                self._tf_cursor_line.set_visible(True)
+                self.temporal_filter_canvas.draw_idle()
 
     def _draw_temporal_placeholder(self, colors, message="Select a cell"):
         """Blank placeholder shown before any cell is selected, or to
         surface a reason why the panel is empty (e.g. a failed STA read)."""
+        self._tf_blit_bg = None
         fig = self.temporal_filter_canvas.fig
         fig.clear()
         ax = fig.add_subplot(111)
@@ -1069,6 +1424,8 @@ class STAPanel(QWidget):
         self._pg_image_item.clear()
         self.rf_ellipse_item.setData([], [])
         self.rf_center_item.setData([], [])
+        self._rf_crosshair_h.hide()
+        self._rf_crosshair_v.hide()
         self.sta_frame_slider.setEnabled(False)
         self.sta_frame_label.setText("—")
         self._current_metrics = None
@@ -1082,8 +1439,7 @@ class STAPanel(QWidget):
     # ──────────────────────────────────────────────────────────────────────────
 
     def toggle_animation(self):
-        dm = getattr(self.main_window, 'data_manager', None)
-        if not dm or not dm.vision_stas:
+        if self.current_sta_data is None:
             return
         if self.main_window._get_selected_cluster_id() is None:
             return
@@ -1092,21 +1448,28 @@ class STAPanel(QWidget):
             self.stop_animation()
         else:
             self._start_animation_timer()
+            self.main_window.current_sta_view = 'animation'
             self.sta_animation_button.setText("⏸  Pause")
 
     def stop_animation(self):
         if self.sta_animation_timer and self.sta_animation_timer.isActive():
             self.sta_animation_timer.stop()
+        self.main_window.current_sta_view = 'rf'
         self.sta_animation_button.setText("▶  Play")
 
     def _start_animation_timer(self):
         if self.current_sta_data is None:
             return
+        fps = {"5 fps": 5, "10 fps": 10, "20 fps": 20}.get(
+            self.sta_fps_combo.currentText(), 10
+        )
+        interval_ms = max(20, int(round(1000 / fps)))
         if self.sta_animation_timer is None:
-            self.sta_animation_timer = QTimer()
+            self.sta_animation_timer = QTimer(self)
             self.sta_animation_timer.timeout.connect(self._advance_frame_internal)
+        self.sta_animation_timer.setInterval(interval_ms)
         if not self.sta_animation_timer.isActive():
-            self.sta_animation_timer.start(100)   # 10 fps
+            self.sta_animation_timer.start()
 
     def _advance_frame_internal(self):
         """Timer tick — advance one frame without stopping the timer."""
@@ -1119,8 +1482,7 @@ class STAPanel(QWidget):
         self.sta_frame_slider.setValue(self.current_frame_index)
         self.sta_frame_slider.blockSignals(False)
 
-        self.sta_frame_label.setText(
-            f"Frame {self.current_frame_index + 1}/{self.total_sta_frames}")
+        self._update_frame_label()
         self._update_pg_image()
 
     # ── frame scrubbing ───────────────────────────────────────────────────────
@@ -1130,8 +1492,7 @@ class STAPanel(QWidget):
             return
         self.stop_animation()
         self.current_frame_index = frame_index
-        self.sta_frame_label.setText(
-            f"Frame {frame_index + 1}/{self.total_sta_frames}")
+        self._update_frame_label()
         self._update_pg_image()
 
     def prev_sta_frame(self):
@@ -1140,9 +1501,10 @@ class STAPanel(QWidget):
         self.stop_animation()
         self.current_frame_index = (
             self.current_frame_index - 1) % self.total_sta_frames
+        self.sta_frame_slider.blockSignals(True)
         self.sta_frame_slider.setValue(self.current_frame_index)
-        self.sta_frame_label.setText(
-            f"Frame {self.current_frame_index + 1}/{self.total_sta_frames}")
+        self.sta_frame_slider.blockSignals(False)
+        self._update_frame_label()
         self._update_pg_image()
 
     def next_sta_frame(self):
@@ -1151,9 +1513,10 @@ class STAPanel(QWidget):
         self.stop_animation()
         self.current_frame_index = (
             self.current_frame_index + 1) % self.total_sta_frames
+        self.sta_frame_slider.blockSignals(True)
         self.sta_frame_slider.setValue(self.current_frame_index)
-        self.sta_frame_label.setText(
-            f"Frame {self.current_frame_index + 1}/{self.total_sta_frames}")
+        self.sta_frame_slider.blockSignals(False)
+        self._update_frame_label()
         self._update_pg_image()
 
     # ── RF canvas click → toggle animation ────────────────────────────────────

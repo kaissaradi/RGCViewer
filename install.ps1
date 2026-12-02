@@ -2,7 +2,7 @@ $ErrorActionPreference = "Stop"
 
 $Repo       = if ($env:ENCORE_REPO) { $env:ENCORE_REPO } else { "https://github.com/kaissaradi/RGCViewer.git" }
 $InstallDir = if ($env:ENCORE_HOME) { $env:ENCORE_HOME } else { Join-Path $env:USERPROFILE ".encore" }
-$BinDir     = Join-Path $env:USERPROFILE ".local\bin"
+$BinDir     = if ($env:ENCORE_BIN) { $env:ENCORE_BIN } else { Join-Path $env:USERPROFILE ".local\bin" }
 $MinPython  = [version]"3.10"
 
 function Info  { param($msg) Write-Host "==> $msg" -ForegroundColor Cyan }
@@ -97,8 +97,21 @@ if (Test-Path (Join-Path $InstallDir ".git")) {
     Update-Checkout $InstallDir $Branch
 } else {
     Info "Cloning Encore into $InstallDir (channel: $Branch)"
-    git clone --branch $Branch $Repo $InstallDir
-    if ($LASTEXITCODE -ne 0) { Fail "git clone failed. Is git installed and the network reachable?" }
+    $PrevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    if ((Test-Path $InstallDir) -and @(Get-ChildItem -Force $InstallDir).Count -gt 0) {
+        git -C $InstallDir init -q
+        git -C $InstallDir remote add origin $Repo
+        git -C $InstallDir fetch --quiet origin $Branch
+        if ($LASTEXITCODE -eq 0) {
+            git -C $InstallDir checkout -q -b $Branch --track "origin/$Branch"
+        }
+    } else {
+        git clone --branch $Branch $Repo $InstallDir
+    }
+    $CloneExit = $LASTEXITCODE
+    $ErrorActionPreference = $PrevEAP
+    if ($CloneExit -ne 0) { Fail "git clone failed. Is git installed and the network reachable?" }
 }
 
 # --- environment ------------------------------------------------------------
@@ -182,8 +195,9 @@ $VenvExe  = Join-Path $Venv "Scripts\encore.exe"
 if ($UseConda) {
     # Launch through "conda run" as well -- calling the exe directly would skip
     # activation and reintroduce the DLL mismatch the conda env exists to avoid.
-    Set-Content -Path $ShimPath -Value "@echo off`r`nconda run --no-capture-output -p `"$Venv`" encore %*" -Encoding ASCII
-    Set-Content -Path $Ps1Path  -Value "& conda run --no-capture-output -p `"$Venv`" encore @args" -Encoding UTF8
+    $CondaExe = $CondaCmd.Source
+    Set-Content -Path $ShimPath -Value "@echo off`r`n`"$CondaExe`" run --no-capture-output -p `"$Venv`" encore %*" -Encoding ASCII
+    Set-Content -Path $Ps1Path  -Value "& `"$CondaExe`" run --no-capture-output -p `"$Venv`" encore @args" -Encoding UTF8
 } else {
     Set-Content -Path $ShimPath -Value "@echo off`r`n`"$VenvExe`" %*" -Encoding ASCII
     Set-Content -Path $Ps1Path  -Value "& `"$VenvExe`" @args" -Encoding UTF8
@@ -191,7 +205,9 @@ if ($UseConda) {
 
 # --- PATH advice -------------------------------------------------------------
 $UserPath = [Environment]::GetEnvironmentVariable("PATH", "User")
-if ($UserPath -notlike "*$BinDir*") {
+$PathEntries = @()
+if ($UserPath) { $PathEntries = $UserPath -split ';' | ForEach-Object { $_.TrimEnd('\') } }
+if ($PathEntries -notcontains $BinDir.TrimEnd('\')) {
     Info "Adding $BinDir to your user PATH"
     [Environment]::SetEnvironmentVariable("PATH", "$BinDir;$UserPath", "User")
     $env:PATH = "$BinDir;$env:PATH"

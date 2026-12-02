@@ -60,6 +60,7 @@ class LazySTADict:
         self._creator_thread = threading.current_thread()
         self._all_readers = [self.reader]
         self._readers_lock = threading.Lock()
+        self._shared_reader_lock = threading.Lock()
         
     def __contains__(self, key):
         keys_set = getattr(self, '_keys_set', None)
@@ -190,6 +191,10 @@ class LazySTADict:
                 "(likely corrupt byte offset in .sta file); returning None.",
                 _READ_TIMEOUT_S, key,
             )
+            # Detach the hung handle from this thread so subsequent reads
+            # open a fresh STAReader instead of racing the stuck worker.
+            if getattr(self, "_local", None) is not None:
+                self._local.reader = None
             _pool.shutdown(wait=False)
             return None
         except Exception as e:
@@ -218,16 +223,31 @@ class LazySTADict:
         return self.keys_list
         
     def close(self):
-        """Close every open reader. Safe to call more than once."""
-        readers = getattr(self, '_all_readers', [])
-        if not readers and hasattr(self, 'reader'):
+        """Close every open reader and drop cached STA cubes. Safe to call repeatedly."""
+        readers_lock = getattr(self, "_readers_lock", None)
+        if readers_lock is not None:
+            with readers_lock:
+                readers = list(getattr(self, "_all_readers", []))
+                self._all_readers = []
+        else:
+            readers = list(getattr(self, "_all_readers", []))
+            self._all_readers = []
+        if not readers and getattr(self, "reader", None) is not None:
             readers = [self.reader]
-        self._all_readers = []
         for r in readers:
             try:
                 r.close()
             except Exception:
                 pass
+        self._local = threading.local()
+        cache_lock = getattr(self, "_cache_lock", None)
+        if cache_lock is not None:
+            with cache_lock:
+                self._cache = {}
+                self._cache_keys = []
+        else:
+            self._cache = {}
+            self._cache_keys = []
 
     def __del__(self):
         try:
@@ -301,6 +321,7 @@ class LazyEIDict:
         self._creator_thread = threading.current_thread()
         self._all_readers = [self.reader]
         self._readers_lock = threading.Lock()
+        self._shared_reader_lock = threading.Lock()
 
     # --- geometry, needed by load_ei_data and the EI panels ----------------
 
@@ -343,7 +364,12 @@ class LazyEIDict:
         return default if value is None else value
 
     def __getitem__(self, key):
-        key = int(key)
+        try:
+            key = int(key)
+        except (TypeError, ValueError):
+            return None
+        if key not in self:
+            return None
 
         with self._cache_lock:
             if key in self._cache:
@@ -351,7 +377,15 @@ class LazyEIDict:
 
         reader = self._reader_for_this_thread()
         try:
-            ei = reader.get_ei_for_cell_id(key)
+            if reader is self.reader:
+                lock = getattr(self, "_shared_reader_lock", None)
+                if lock is not None:
+                    with lock:
+                        ei = reader.get_ei_for_cell_id(key)
+                else:
+                    ei = reader.get_ei_for_cell_id(key)
+            else:
+                ei = reader.get_ei_for_cell_id(key)
         except Exception:
             logger.warning("Could not read the EI for cell %s", key, exc_info=True)
             return None
@@ -410,6 +444,7 @@ class LazyEIDict:
                 r.close()
             except Exception:
                 pass
+        self._local = threading.local()
         with self._cache_lock:
             self._cache = {}
             self._cache_keys = []

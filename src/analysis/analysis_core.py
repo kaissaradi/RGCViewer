@@ -392,8 +392,11 @@ def compute_sta_metrics(sta_data, stafit, vision_params, cell_id):
             dom_trace = tc_matrix[:, 0]
         else:
             energies = np.sum(tc_matrix**2, axis=0)
-            # Intercept duplicated B/W signal across R/G/B and force Blue
-            if np.isclose(energies[0], energies[2], rtol=1e-5):
+            # Intercept duplicated B/W signal across all R/G/B channels and force Blue
+            if (
+                np.isclose(energies[0], energies[1], rtol=1e-5)
+                and np.isclose(energies[0], energies[2], rtol=1e-5)
+            ):
                 dom_idx = 2
             else:
                 dom_idx = int(np.argmax(energies))
@@ -448,13 +451,32 @@ def compute_sta_metrics(sta_data, stafit, vision_params, cell_id):
             logger.debug("FWHM calculation failed: %s", exc)
             fwhm_t_start = fwhm_t_end = fwhm_h = float("nan")
 
-        # Biphasic index
-        post = norm[primary_idx + 1 :]
-        if len(post) > 0:
-            secondary_val = float(np.max(post) if is_off else np.min(post))
-            biphasic = abs(secondary_val / primary_val) if primary_val != 0 else 0.0
+        # Biphasic index: opposite-polarity rebound lobe *earlier* in time than
+        # the primary peak (closer to stimulus onset, further before the spike).
+        # Monophasic filters with no opposite-polarity lobe yield 0.0.
+        if len(time_axis) >= 2 and time_axis[0] > time_axis[-1]:
+            earlier = norm[primary_idx + 1 :]
+        else:
+            earlier = norm[:primary_idx]
+        if len(earlier) > 0 and primary_val != 0:
+            opp_val = float(np.max(earlier)) if is_off else float(-np.min(earlier))
+            biphasic = max(0.0, opp_val) / abs(float(primary_val))
         else:
             biphasic = 0.0
+
+        # Time-to-zero (ms): zero-crossing immediately preceding the primary peak
+        # (Ravi et al. temporal kinetics feature), NaN if monophasic / no crossing.
+        t_zero_ms = float("nan")
+        if len(time_axis) == len(norm) and primary_idx > 0:
+            sign_p = -1.0 if is_off else 1.0
+            for k in range(primary_idx, 0, -1):
+                if norm[k] * sign_p > 0 and norm[k - 1] * sign_p <= 0:
+                    denom = float(norm[k] - norm[k - 1])
+                    frac = float(-norm[k - 1]) / denom if denom != 0 else 0.0
+                    t_zero_ms = float(
+                        time_axis[k - 1] + frac * (time_axis[k] - time_axis[k - 1])
+                    )
+                    break
 
         # SNR: response std vs. early-baseline std
         baseline_len = int(0.25 * len(norm))
@@ -491,6 +513,7 @@ def compute_sta_metrics(sta_data, stafit, vision_params, cell_id):
             "fwhm_t_end": fwhm_t_end,
             "fwhm_h": fwhm_h,
             "biphasic": biphasic,
+            "t_zero_ms": t_zero_ms,
             "snr": snr,
             "source": source,
         }
@@ -501,19 +524,22 @@ def compute_sta_metrics(sta_data, stafit, vision_params, cell_id):
         metrics["RF σx (stix)"] = "no fit"
         metrics["RF σy (stix)"] = "no fit"
     elif stafit:
-        sx, sy = stafit.std_x, stafit.std_y
+        sx = getattr(stafit, "std_x", float("nan"))
+        sy = getattr(stafit, "std_y", float("nan"))
+        rot = getattr(stafit, "rot", getattr(stafit, "theta", 0.0))
+        if all(np.isfinite(v) for v in (sx, sy, rot)) and sx > 0 and sy > 0:
+            orientation_deg = np.rad2deg(rot) % 180  # keep in [0, 180)
+            area = np.pi * sx * sy
+            ellipticity = sy / sx
 
-        orientation_deg = np.rad2deg(stafit.rot) % 180  # keep in [0, 180)
-        area = np.pi * sx * sy
-        ellipticity = (sy / sx) if sx > 0 else float("inf")
-
-        metrics["RF σx (stix)"] = f"{sx:.2f}"
-        metrics["RF σy (stix)"] = f"{sy:.2f}"
-        metrics["RF Area (stix²)"] = f"{area:.1f}"
-        metrics["Orientation (°)"] = f"{orientation_deg:.1f}"
-        metrics["Ellipticity"] = (
-            f"{ellipticity:.2f}" if not np.isinf(ellipticity) else "∞"
-        )
+            metrics["RF σx (stix)"] = f"{sx:.2f}"
+            metrics["RF σy (stix)"] = f"{sy:.2f}"
+            metrics["RF Area (stix²)"] = f"{area:.1f}"
+            metrics["Orientation (°)"] = f"{orientation_deg:.1f}"
+            metrics["Ellipticity"] = f"{ellipticity:.2f}"
+        else:
+            metrics["RF σx (stix)"] = "no fit"
+            metrics["RF σy (stix)"] = "no fit"
 
     return metrics
 

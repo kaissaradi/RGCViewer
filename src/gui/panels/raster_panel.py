@@ -466,10 +466,16 @@ class RasterPanel(QWidget):
         if not self.rate_plot.sceneBoundingRect().contains(ev.scenePos()) or self._rows_start is None:
             return
         t = float(vb.mapSceneToView(ev.scenePos()).x())
-        rows = np.searchsorted(self._rows_start, t, side="right") - 1
-        if rows < 0:
+        rows = int(np.searchsorted(self._rows_start, t, side="right") - 1)
+        if rows < 0 or rows >= len(self._rows_start):
             return
-        pos = int(np.flatnonzero(self._row_order == rows)[0]) if self._row_order is not None else int(rows)
+        if self._row_order is not None:
+            hits = np.flatnonzero(self._row_order == rows)
+            if not len(hits):
+                return
+            pos = int(hits[0])
+        else:
+            pos = rows
         _xr, (y0, y1) = self.fold_plot.getViewBox().viewRange()
         half = max(2.0, (y1 - y0) / 2.0)
         self.fold_plot.setYRange(max(0, pos - half), pos + half, padding=0)
@@ -533,25 +539,38 @@ class RasterPanel(QWidget):
                 sims = rd.ei_similarities(dm, cid, [n.cluster_id for n in nbs])
                 return rd.rank_neighbours(nbs, sims)
 
-            def done(nbs):
-                self._signals = None
+            from ..workers.workers import BackgroundCall
+            from qtpy.QtCore import QThreadPool
+            task = BackgroundCall(work)
+            sig = task.signals
+            inflight = getattr(self, "_inflight_signals", None)
+            if inflight is None:
+                inflight = self._inflight_signals = set()
+            inflight.add(sig)
+            self._signals = sig
+
+            def done(nbs, _sig=sig):
+                inflight.discard(_sig)
+                if self._signals is _sig:
+                    self._signals = None
                 if self.main_window.data_manager is not dm:     # another run, or closed
                     return
                 self._nb_cache[key] = nbs
                 if self._pending == key and self._cid == cid:
                     self._set_neighbours(nbs)
 
-            def failed(exc):
-                self._signals = None
+            def failed(exc, _sig=sig):
+                inflight.discard(_sig)
+                if self._signals is _sig:
+                    self._signals = None
+                if self.main_window.data_manager is not dm:
+                    return
                 logger.warning("nearby units failed for %s", cid, exc_info=exc)
-                self.nb_note.setText(f"Could not find nearby units: {exc}")
+                if self._pending == key and self._cid == cid:
+                    self.nb_note.setText(f"Could not find nearby units: {exc}")
 
-            from ..workers.workers import BackgroundCall
-            from qtpy.QtCore import QThreadPool
-            task = BackgroundCall(work)
-            self._signals = task.signals
-            task.signals.done.connect(done)
-            task.signals.failed.connect(failed)
+            sig.done.connect(done)
+            sig.failed.connect(failed)
             QThreadPool.globalInstance().start(task)
             return
         if mode == 1:
@@ -567,6 +586,9 @@ class RasterPanel(QWidget):
         self._neighbours = []
         self._pair_stats = {}
         self.table.setRowCount(0)
+        if hasattr(self, "ccg_bars"):
+            self.ccg_bars.setOpts(x=[], height=[])
+            self.ccg_plot.setTitle("CCG")
         self.nb_note.setText(f"{len(ids)} lanes: this cell on top, each lane scaled to its own peak.")
         self._set_lane_ids(ids)
 
@@ -576,6 +598,9 @@ class RasterPanel(QWidget):
         self._compute_pairs()
         self._fill_table()
         if not nbs:
+            if hasattr(self, "ccg_bars"):
+                self.ccg_bars.setOpts(x=[], height=[])
+                self.ccg_plot.setTitle("CCG")
             self.nb_note.setText("No other unit within 100 µm or with a similar template.")
         else:
             src = {n.sim_source for n in nbs if n.sim_source}
@@ -673,7 +698,8 @@ class RasterPanel(QWidget):
                 self.table.setItem(r, col, item)
 
     def _on_table_pick(self):
-        rows = self.table.selectionModel().selectedRows()
+        sel_model = self.table.selectionModel()
+        rows = sel_model.selectedRows() if sel_model is not None else []
         if not rows or not self._neighbours:
             return
         r = rows[0].row()

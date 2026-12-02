@@ -11,11 +11,13 @@ _FILES = {
 def no_stimulus(kind: str) -> str:
     """The run has no analysis of this stimulus at all."""
     what, pattern = _FILES[kind]
-    return (f"This run has no {what} analysis.\n\n"
+    base = (f"This run has no {what} analysis.\n\n"
             f"Encore looks for {pattern} in the run folder, its ksfiles/ folder, or the "
-            f"folder above.\n"
-            f"If the stimulus ran in another run of this retina, File ▸ Map Reference Run "
-            f"can borrow its responses.")
+            f"folder above.")
+    if kind == "contrast":
+        return base
+    return (base + "\nIf the stimulus ran in another run of this retina, File ▸ Match Runs "
+            "can borrow its responses.")
 
 
 def no_cell_response(kind: str, cluster_id) -> str:

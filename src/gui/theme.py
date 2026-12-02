@@ -328,6 +328,11 @@ def apply_plot_theme(target, colors: dict) -> None:
             return
         if layout_widget is not None and isinstance(target, layout_widget):
             target.setBackground(bg)
+            ci = getattr(target, "ci", None)
+            if ci is not None and plot_item_cls is not None:
+                for item in list(getattr(ci, "items", {}).keys()):
+                    if isinstance(item, plot_item_cls):
+                        _style_pg_plot_item(item, colors)
             return
         if plot_item_cls is not None and isinstance(target, plot_item_cls):
             _style_pg_plot_item(target, colors)
@@ -388,8 +393,9 @@ def _style_mpl_axes(ax, colors: dict) -> None:
         side.set_color(spine)
         side.set_linewidth(0.8)
     ax.tick_params(colors=tick, labelsize=8)
-    ax.xaxis.label.set_color(tick)
-    ax.yaxis.label.set_color(tick)
+    label_color = colors.get("text_secondary", tick)
+    ax.xaxis.label.set_color(label_color)
+    ax.yaxis.label.set_color(label_color)
     title = ax.title
     if title is not None:
         title.set_color(colors["text_primary"])
@@ -400,16 +406,18 @@ def _style_mpl_axes(ax, colors: dict) -> None:
 def feature_palette(colors: dict = None) -> dict:
     """Map app theme tokens onto the Feature Extraction dialog's local keys."""
     colors = resolve_theme_colors(colors)
+    # Use high-contrast plot_scatter on dark backgrounds (accent fill is 1.98:1 on dark panel)
+    plot_accent = colors.get("plot_scatter", colors["accent"]) if not is_light_theme(colors) else colors["accent"]
     return {
         "bg": colors["bg_base"],
         "surface": colors["bg_panel"],
         "border": colors["border_default"],
         "text_primary": colors["text_primary"],
         "text_muted": colors["text_secondary"],
-        "accent": colors["accent"],
+        "accent": plot_accent,
         "highlight": colors["plot_peak"],
         "grid": colors["border_subtle"],
-        "progress_fg": colors["accent"],
+        "progress_fg": plot_accent,
         "progress_bg": colors["bg_elevated"],
         "btn_active": colors["accent"],
         "btn_inactive": colors["bg_elevated"],

@@ -141,9 +141,12 @@ class ChirpPanel(QWidget):
         self.contrast_plot.setLabel("left", "Amplitude (Hz)")
 
         # One time axis for the three stacked traces: zooming the PSTH must
-        # carry the raster and the stimulus with it or they stop lining up.
+        # carry the raster and the stimulus with it, and pinning left-axis
+        # widths keeps t=0 aligned vertically across all three panels.
         for p in (self.stim_plot, self.raster_plot):
             p.setXLink(self.psth_plot)
+        for p in (self.stim_plot, self.raster_plot, self.psth_plot):
+            p.getAxis("left").setWidth(48)
 
         # The stimulus strip is a legend, not data; the tuning row needs room
         # for its axes.
@@ -235,10 +238,13 @@ class ChirpPanel(QWidget):
         self._add_phase_regions(self.raster_plot, timing)
         self._add_phase_regions(self.psth_plot, timing)
         self._draw_raster(trials, bin_ms, colors)
+        raw_psth = np.asarray(data["psth_mean"], dtype=float)
         psth = self._draw_psth(data, trials, bin_ms, colors)
         self._draw_polarity(psth, timing, bin_ms, data, dm, cluster_id, colors)
-        self._draw_frequency(psth, timing, bin_ms, colors)
-        self._draw_contrast(psth, timing, bin_ms, colors)
+        # Pass unsmoothed PSTH to FFT-based frequency & contrast tuning so 25 ms
+        # Gaussian smoothing does not attenuate 10–15 Hz responses by 70–94%.
+        self._draw_frequency(raw_psth, timing, bin_ms, colors)
+        self._draw_contrast(raw_psth, timing, bin_ms, colors)
         self.psth_plot.setXRange(0, timing.total, padding=0.01)
 
     def _show_borrow_note(self, borrowed):
@@ -252,7 +258,7 @@ class ChirpPanel(QWidget):
             f"Borrowed from {run}: matched cell {b['reference_id']} "
             f"(EI match {b['confidence']:.2f}, {b['status']})")
         self.borrow_note.setToolTip(
-            "This run has no chirp response for this cell. File ▸ Map Reference Run "
+            "This run has no chirp response for this cell. File ▸ Match Runs "
             "matched it by its electrical image to a cell of the reference run, and "
             f"this is that cell's chirp.\n{b['run']}")
         self.borrow_note.show()
@@ -314,10 +320,12 @@ class ChirpPanel(QWidget):
 
     def _draw_psth(self, data, trials, bin_ms, colors):
         """Draws the PSTH and returns the (smoothed) trace the tuning uses."""
-        sigma = SMOOTH_MS / bin_ms
         psth = np.asarray(data["psth_mean"], dtype=float)
+        if bin_ms <= 0 or psth.size == 0:
+            return psth
+        sigma = SMOOTH_MS / bin_ms
         smoothed = ndimage.gaussian_filter1d(psth, sigma=sigma, mode="nearest")
-        t = np.arange(len(smoothed)) * bin_ms / 1000.0
+        t = (np.arange(len(smoothed)) + 0.5) * bin_ms / 1000.0
 
         split = self.split_chk.isChecked() and trials is not None and \
             len(trials["blocks"]) > 1
@@ -401,6 +409,9 @@ class ChirpPanel(QWidget):
                 labelOpts={"position": 0.9, "color": colors.get("plot_peak", "y")}))
 
     def _draw_contrast(self, psth, timing, bin_ms, colors):
+        self.contrast_plot.setTitle(
+            "Contrast tuning", color=colors["text_secondary"], size="9pt"
+        )
         contrasts, amps, snr = chirp_calc.contrast_tuning(psth, timing, bin_ms)
         if not len(contrasts):
             return

@@ -11,7 +11,8 @@ from pathlib import Path
 
 from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy,
+    QVBoxLayout, QWidget,
 )
 
 STEPS = (
@@ -39,8 +40,14 @@ class WelcomePanel(QWidget):
         super().__init__()
         self.main_window = main_window
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(48, 40, 48, 40)
-        outer.addStretch(1)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll_inner = QWidget()
+        scroll_lay = QVBoxLayout(scroll_inner)
+        scroll_lay.setContentsMargins(48, 32, 48, 32)
+        scroll_lay.addStretch(1)
 
         body = QVBoxLayout()
         body.setSpacing(14)
@@ -50,12 +57,22 @@ class WelcomePanel(QWidget):
         self.lead.setWordWrap(True)
         body.addWidget(self.lead)
 
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
         open_btn = QPushButton("Open a run…   (Ctrl+O)")
         open_btn.setObjectName("primaryButton")
         open_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         open_btn.clicked.connect(lambda: main_window.load_directory())
         self.open_btn = open_btn
-        body.addWidget(open_btn)
+        btn_row.addWidget(open_btn)
+
+        open_vision_btn = QPushButton("Open Vision Folder…")
+        open_vision_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        open_vision_btn.clicked.connect(lambda: main_window.load_vision_directory())
+        self.open_vision_btn = open_vision_btn
+        btn_row.addWidget(open_vision_btn)
+        btn_row.addStretch(1)
+        body.addLayout(btn_row)
 
         self.recent_buttons = []
         self.heads = []
@@ -112,7 +129,10 @@ class WelcomePanel(QWidget):
         holder.setMaximumWidth(860)
         wrap.addWidget(holder, 4)
         wrap.addStretch(1)
-        outer.addLayout(wrap)
+        scroll_lay.addLayout(wrap)
+        scroll_lay.addStretch(2)
+        scroll.setWidget(scroll_inner)
+        outer.addWidget(scroll)
         outer.addStretch(2)
         self.restyle_plots(main_window.get_current_colors())
 

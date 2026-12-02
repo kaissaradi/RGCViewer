@@ -33,7 +33,7 @@ import logging
 import os
 import struct
 from collections import namedtuple
-from typing import Dict, Tuple, List, Optional, Any, Union, Set
+from typing import Dict, Tuple, List, Optional, Any, Set
 
 import numpy as np
 
@@ -344,9 +344,7 @@ class GlobalsFileReader(ChunkFileReader):
             if not self.has_tag(self.ELECTRODEMAP_TAG):
                 raise AssertionError("Reconfigurable map not in globals file")
             coords_with_ttl = self.read_chunk_pair_float_array_dtype(self.ELECTRODEMAP_TAG)
-            disconnected = (elmap.get_disconnected_electrode_set_by_array_id(reconfig_id)
-                            if elmap is not None else set())
-            return coords_with_ttl[1:, :], disconnected
+            return coords_with_ttl[1:, :], set()
 
         # Standard Litke array: coordinates are NOT in the file; need the table.
         if elmap is None:
@@ -402,7 +400,7 @@ def _resolve_ei_payload_channels(file_size: int, header_size: int,
     otherwise the globals map; otherwise the two standard Litke widths.
     """
     candidates = []
-    if elmap is not None:
+    if elmap is not None and array_id != BOARD_ID_RECONFIGURABLE:
         try:
             n_from_id = elmap.get_litke_array_coordinates_by_array_id(
                 array_id).shape[0] + 1
@@ -945,7 +943,6 @@ class GlobalsFileWriter:
             fp.write(self._chunk(self.ARRAYID_TAG, struct.pack(">i", int(array_id))))
             if electrode_coords_with_ttl is not None:
                 c = np.ascontiguousarray(electrode_coords_with_ttl, dtype=np.float64)
-                n = c.shape[0]
                 payload = (_pack_be_f4(c[:, 0]) + _pack_be_f4(c[:, 1]))
                 fp.write(self._chunk(self.ELECTRODEMAP_TAG, payload))
 

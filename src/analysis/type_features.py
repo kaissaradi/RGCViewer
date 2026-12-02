@@ -20,7 +20,7 @@ the same code runs on the lab library and on a new, unlabelled run.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, Sequence
 
 import numpy as np
 

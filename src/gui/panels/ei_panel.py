@@ -242,6 +242,14 @@ class EIPanel(QWidget):
 
         # waveform overlay state (used when current_view == "Waveform")
         self._waveform_artists: list = []
+        # cached Heatmap artists for fast in-place frame animation
+        self._hm_state: dict | None = None
+        # synchronized time cursors on the right-hand temporal plots
+        self._temporal_cursors: list = []
+        self._syncing_cursor: bool = False
+        # axon vector overlay + multi-cluster shared scale toggles
+        self._show_axon: bool = False
+        self._shared_scale: bool = True
 
         # ── build layout ───────────────────────────────────────────────────
         self._build_ui()
@@ -317,6 +325,30 @@ class EIPanel(QWidget):
         self.view_combo.currentTextChanged.connect(self._on_view_changed)
         row.addWidget(self.view_combo)
 
+        # ── Axon vector overlay toggle ─────────────────────────────────────
+        self.axon_btn = QPushButton("Axon")
+        self.axon_btn.setCheckable(True)
+        self.axon_btn.setChecked(False)
+        self.axon_btn.setFixedHeight(24)
+        self.axon_btn.setToolTip(
+            "Overlay fitted axon propagation direction and conduction speed (m/s)"
+        )
+        self.axon_btn.toggled.connect(self._on_axon_toggled)
+        row.addWidget(self.axon_btn)
+
+        # ── Shared scale toggle (multi-cluster Waveform comparison) ────────
+        self.shared_scale_btn = QPushButton("Shared Scale")
+        self.shared_scale_btn.setCheckable(True)
+        self.shared_scale_btn.setChecked(True)
+        self.shared_scale_btn.setFixedHeight(24)
+        self.shared_scale_btn.setToolTip(
+            "When comparing multiple clusters in Waveform view, normalize all "
+            "clusters to the same peak µV scale so relative amplitudes are honest."
+        )
+        self.shared_scale_btn.toggled.connect(self._on_shared_scale_toggled)
+        self.shared_scale_btn.hide()
+        row.addWidget(self.shared_scale_btn)
+
         row.addStretch()
 
         # ── Photo overlay toggle ───────────────────────────────────────────
@@ -363,13 +395,19 @@ class EIPanel(QWidget):
 
     def _build_anim_controls(self) -> QHBoxLayout:
         row = QHBoxLayout()
-        row.setSpacing(6)
+        row.setSpacing(4)
 
         self.play_btn = QPushButton("▶")
-        self.play_btn.setFixedWidth(32)
-        self.play_btn.setToolTip("Play / Pause EI animation")
+        self.play_btn.setFixedWidth(30)
+        self.play_btn.setToolTip("Play / Pause EI propagation animation")
         self.play_btn.clicked.connect(self._toggle_animation)
         row.addWidget(self.play_btn)
+
+        self.prev_frame_btn = QPushButton("‹")
+        self.prev_frame_btn.setFixedWidth(24)
+        self.prev_frame_btn.setToolTip("Previous EI sample frame")
+        self.prev_frame_btn.clicked.connect(lambda: self._step_frame(-1))
+        row.addWidget(self.prev_frame_btn)
 
         self.frame_slider = QSlider(Qt.Orientation.Horizontal)
         self.frame_slider.setMinimum(0)
@@ -378,8 +416,30 @@ class EIPanel(QWidget):
         self.frame_slider.valueChanged.connect(self._on_frame_slider)
         row.addWidget(self.frame_slider)
 
-        self.frame_label = QLabel("t: 0 ms")
-        self.frame_label.setMinimumWidth(70)
+        self.next_frame_btn = QPushButton("›")
+        self.next_frame_btn.setFixedWidth(24)
+        self.next_frame_btn.setToolTip("Next EI sample frame")
+        self.next_frame_btn.clicked.connect(lambda: self._step_frame(1))
+        row.addWidget(self.next_frame_btn)
+
+        self.max_proj_btn = QPushButton("Max")
+        self.max_proj_btn.setCheckable(True)
+        self.max_proj_btn.setChecked(True)
+        self.max_proj_btn.setFixedWidth(40)
+        self.max_proj_btn.setToolTip("Show all-time max-projection (soma + full axon)")
+        self.max_proj_btn.clicked.connect(self._on_max_proj_clicked)
+        row.addWidget(self.max_proj_btn)
+
+        self.speed_combo = _ComboBoxNoWheel()
+        self.speed_combo.addItems(["0.25×", "0.5×", "1×", "2×"])
+        self.speed_combo.setCurrentText("1×")
+        self.speed_combo.setFixedWidth(56)
+        self.speed_combo.setToolTip("Animation playback speed")
+        self.speed_combo.currentTextChanged.connect(self._on_speed_changed)
+        row.addWidget(self.speed_combo)
+
+        self.frame_label = QLabel("Max Proj")
+        self.frame_label.setMinimumWidth(84)
         row.addWidget(self.frame_label)
 
         return row
@@ -483,22 +543,25 @@ class EIPanel(QWidget):
             self._show_message("Error loading EI data", color="red")
 
     def restyle_plots(self, colors):
+        self._hm_state = None
         self.spatial_canvas.restyle(colors)
         self.mountain_widget.restyle(colors)
         self.temporal_widget.setBackground(colors["bg_panel"])
-        self.temporal_plot.getAxis
-        for side in ("bottom", "left"):
-            self.temporal_plot.getAxis(side).setPen(pg.mkPen(colors["border_default"]))
-            self.temporal_plot.getAxis(side).setTextPen(
-                pg.mkPen(colors["text_secondary"])
-            )
         if self.current_ei_data is not None:
             self.update_ei(self.current_cluster_ids)
 
     def clear(self):
         self._stop_animation()
+        self._hm_state = None
+        self._temporal_cursors = []
+        self.current_ei_data = None
+        self.current_ei_error = None
+        self.current_ei_map_list = None
+        self.current_cluster_ids = None
+        self.current_channels = None
         self.spatial_canvas.fig.clear()
         self.spatial_canvas.draw()
+        self.temporal_widget.clear()
 
     # -----------------------------------------------------------------------
     # Key events (←/→ navigate overlay)
@@ -556,38 +619,28 @@ class EIPanel(QWidget):
 
         ch_pos = self._resolve_channel_positions()
         dm = self.main_window.data_manager
-        key = (getattr(dm, "generation", None), getattr(dm, "_vision_source", None),
-               tuple(self._array_matrix()))
-        if key != self._ei_map_cache_key:
-            self._ei_map_cache.clear()
-            self._ei_map_cache_key = key
-        ei_maps, final_ids, final_ei, final_err = [], [], [], []
-
+        # Validate EI channel counts directly without running dead Delaunay
+        # griddata interpolation (heatmap & waveform views read current_ei_data).
+        final_ids, final_ei, final_err = [], [], []
         for ei_data, orig_id, err_data in zip(valid_ei, valid_orig, valid_err):
-            # use cached ei_map when available
-            cached = self._ei_map_cache.get(orig_id)
-            if cached is not None:
-                ei_map = cached
-            else:
-                ei_map = compute_ei_map(ei_data, ch_pos)
-                if ei_map is not None:
-                    self._ei_map_cache[orig_id] = ei_map
-            if ei_map is not None:
-                ei_maps.append(ei_map)
+            if ei_data.shape[0] == ch_pos.shape[0] and ei_data.shape[1] > 0:
                 final_ids.append(orig_id)
                 final_ei.append(ei_data)
                 final_err.append(err_data)
 
-        if not ei_maps:
+        if not final_ei:
             self.clear()
             return
 
-        self.current_ei_map_list = ei_maps
+        if self.current_view != "Heatmap":
+            self._hm_state = None
+        self.current_ei_map_list = None
         self.current_cluster_ids = final_ids
         self.current_ei_data = final_ei
         self.current_ei_error = final_err
         self.n_frames = final_ei[0].shape[1]
         self.overlay_index = 0
+        self.shared_scale_btn.setVisible(len(final_ei) > 1 and self.current_view == "Waveform")
 
         # Resolve soma frame: prefer Vision nl_points; else fall back to the
         # global trough (deepest negative sample across all channels), which
@@ -596,8 +649,9 @@ class EIPanel(QWidget):
             soma_frame = int(np.argmin(final_ei[0].min(axis=0)))
         self._soma_frame = soma_frame
 
+        # n_interval=1 so the 2nd strongest electrode is not skipped
         top_ch = self._get_top_electrodes(
-            final_ei[0], n_interval=2, n_markers=3, b_sort=True
+            final_ei[0], n_interval=1, n_markers=3, b_sort=True
         )
         self.current_channels = top_ch
 
@@ -610,6 +664,7 @@ class EIPanel(QWidget):
         # `_anim_frame` at -1 so a View-combo round-trip does not snap to the
         # soma sample that `_setup_anim_controls` parked the slider on.
         self._anim_frame = -1
+        self._sync_max_proj_ui()
         self._redraw_current_view()
         self._draw_temporal(final_ei, final_ids, top_ch)
 
@@ -626,17 +681,21 @@ class EIPanel(QWidget):
         ei_data = lw["median_ei"]
         ch_pos = array_orientation.to_display(
             self.main_window.data_manager.channel_positions, self._array_matrix())
+        self._hm_state = None
         self.current_ei_data = [ei_data]
         self.current_ei_error = [None]
         self.current_cluster_ids = [primary_id]
+        self.overlay_index = 0
         self.n_frames = ei_data.shape[1]
         # KS EIs use window=(-20, 60): trough ~sample 20. Derive robustly
         # from the global minimum so it tracks whatever alignment is present.
         self._soma_frame = int(np.argmin(ei_data.min(axis=0)))
         self.current_ei_map_list = None
+        self._update_overlay_nav()
+        self.shared_scale_btn.hide()
 
         top_ch = self._get_top_electrodes(
-            ei_data, n_interval=2, n_markers=3, b_sort=True
+            ei_data, n_interval=1, n_markers=3, b_sort=True
         )
         self.current_channels = top_ch
         self._setup_anim_controls()
@@ -660,6 +719,7 @@ class EIPanel(QWidget):
                 hw,
                 self.main_window.data_manager.sampling_rate,
                 _pre_samples=20,
+                colors=colors,
             )
             title = f"Cluster {primary_id}"
             if is_fallback:
@@ -750,6 +810,89 @@ class EIPanel(QWidget):
                 ceil = float(np.max(np.abs(ei_data[:n_ch]))) or 1.0
             self._global_ei_scale = ceil
         norm_mag = np.clip(mag / ceil, 0.0, 1.0)
+
+        photo_on = bool(
+            self._overlay_enabled
+            and self._overlay_image_rgba is not None
+            and self._overlay_extent_um is not None
+        )
+        ch_sig = tuple(int(c) for c in self.current_channels) if self.current_channels is not None else ()
+        hl_col = colors.get("plot_highlight", colors.get("plot_scatter", "#4A82D6"))
+
+        # Fast path: update EllipseCollection sizes/colors (and, on cell change,
+        # colour limits + top-channel markers) in-place without fig.clear(),
+        # fig.colorbar(), or tight_layout().
+        st = self._hm_state
+        if (
+            st is not None
+            and st["ax"] in self.spatial_canvas.fig.axes
+            and st["signed"] == signed
+            and st["n_ch"] == n_ch
+            and st["bg"] == colors["bg_panel"]
+            and st["photo_on"] == photo_on
+            and st["axon_on"] == bool(self._show_axon)
+            and (st["cid"] == cluster_id or not self._show_axon)
+        ):
+            if st["cid"] != cluster_id or st["ceil"] != ceil:
+                st["cnorm"].vmin = -ceil if signed else 0.0
+                st["cnorm"].vmax = ceil
+                st["sm"].changed()
+                st["ceil"] = ceil
+            if st["cid"] != cluster_id or st["ch_sig"] != ch_sig:
+                for m in st["markers"]:
+                    try:
+                        m.remove()
+                    except Exception:
+                        pass
+                new_markers = []
+                if self.current_channels is not None:
+                    from matplotlib.patches import Circle
+                    for j, ch in enumerate(self.current_channels):
+                        if ch >= len(ch_pos):
+                            continue
+                        x, y = ch_pos[ch]
+                        p_art = st["ax"].add_patch(
+                            Circle(
+                                (x, y), pitch * 0.7, fill=False,
+                                edgecolor=hl_col, linewidth=1.5, zorder=3, alpha=0.95,
+                            )
+                        )
+                        t_art = st["ax"].text(
+                            x, y + pitch * 0.9, str(j),
+                            color=hl_col, fontsize=7.5, ha="center", va="bottom",
+                            zorder=3, fontweight="bold",
+                        )
+                        new_markers.extend((p_art, t_art))
+                st["markers"] = new_markers
+                st["cid"] = cluster_id
+                st["ch_sig"] = ch_sig
+            if signed:
+                face_rgba = np.array(st["cmap"](st["cnorm"](values)))
+            else:
+                face_rgba = np.array(st["cmap"](st["cnorm"](mag)))
+            if frame < 0 or frame >= self.n_frames:
+                gmax_all = float(np.max(np.abs(ei_data[:n_ch]))) or 1.0
+                gated = np.where(mag > (0.06 * gmax_all), norm_mag, 0.0)
+            else:
+                gated = np.where(norm_mag < 0.12, 0.0, norm_mag)
+            r_min = pitch * 0.04
+            r_max = pitch * 0.42
+            radii = r_min + (r_max - r_min) * np.sqrt(gated)
+            alphas = 0.10 + 0.42 * gated
+            face_rgba[:, 3] = alphas
+            widths = radii * 2.0
+            glow_rgba = np.column_stack([face_rgba[:, :3], alphas * 0.25])
+            st["bubbles"].set_widths(widths)
+            st["bubbles"].set_heights(widths)
+            st["bubbles"].set_facecolors(face_rgba)
+            st["glow"].set_widths(widths * 1.6)
+            st["glow"].set_heights(widths * 1.6)
+            st["glow"].set_facecolors(glow_rgba)
+            if st["title_obj"] is not None:
+                st["title_obj"].set_text(title)
+            self.spatial_canvas.draw_idle()
+            self._sync_temporal_cursors()
+            return
 
         self.spatial_canvas.fig.clear()
         ax = self.spatial_canvas.fig.add_subplot(111)
@@ -856,23 +999,29 @@ class EIPanel(QWidget):
         ax.set_aspect("equal", adjustable="box")
         ax.axis("off")
 
-        # top-channel markers (ring + rank label)
+        # top-channel markers (ring + rank label — theme-safe highlight color)
+        markers = []
         if self.current_channels is not None:
+            from matplotlib.patches import Circle
             for j, ch in enumerate(self.current_channels):
                 if ch >= len(ch_pos):
                     continue
                 x, y = ch_pos[ch]
-                ax.add_patch(
-                    __import__("matplotlib.patches", fromlist=["Circle"]).Circle(
+                p_art = ax.add_patch(
+                    Circle(
                         (x, y), pitch * 0.7, fill=False,
-                        edgecolor="cyan", linewidth=1.4, zorder=3, alpha=0.9,
+                        edgecolor=hl_col, linewidth=1.5, zorder=3, alpha=0.95,
                     )
                 )
-                ax.text(
+                t_art = ax.text(
                     x, y + pitch * 0.9, str(j),
-                    color="cyan", fontsize=7, ha="center", va="bottom",
+                    color=hl_col, fontsize=7.5, ha="center", va="bottom",
                     zorder=3, fontweight="bold",
                 )
+                markers.extend((p_art, t_art))
+
+        if self._show_axon:
+            self._draw_axon_overlay(ax, ei_data[:n_ch], pos, pitch, colors)
 
         # colourbar for interpretability
         sm = mpl_cm.ScalarMappable(norm=cnorm, cmap=cmap)
@@ -887,28 +1036,92 @@ class EIPanel(QWidget):
         cbar.ax.tick_params(colors=colors["text_secondary"], labelsize=7)
         cbar.outline.set_edgecolor(colors["border_subtle"])
 
-        self.spatial_canvas.fig.suptitle(
+        title_obj = self.spatial_canvas.fig.suptitle(
             title, color=colors["text_primary"], fontsize=13
         )
-        self.spatial_canvas.fig.tight_layout()
+        self._hm_state = {
+            "ax": ax,
+            "bubbles": bubbles,
+            "glow": glow,
+            "cmap": cmap,
+            "cnorm": cnorm,
+            "sm": sm,
+            "ceil": ceil,
+            "signed": signed,
+            "cid": cluster_id,
+            "ch_sig": ch_sig,
+            "markers": markers,
+            "n_ch": n_ch,
+            "bg": colors["bg_panel"],
+            "photo_on": photo_on,
+            "axon_on": bool(self._show_axon),
+            "title_obj": title_obj,
+        }
+        self.spatial_canvas.fig.subplots_adjust(left=0.02, right=0.90, top=0.92, bottom=0.02)
         self.spatial_canvas.draw()
+        self._sync_temporal_cursors()
+
+    def _draw_axon_overlay(self, ax, ei_arr, pos, pitch, colors):
+        """Draw fitted axon propagation vector and conduction speed on *ax*."""
+        try:
+            from ...analysis import axon_bearing as ab
+            sr_khz = (
+                float(getattr(self.main_window.data_manager, "sampling_rate", 20_000.0) or 20_000.0)
+                / 1000.0
+            )
+            amin, tmin, _noise = ab.ei_features(ei_arr, nl_points=self._soma_frame or None)
+            res = ab.cell_axon(amin, tmin, pos, pitch, fs_khz=sr_khz)
+            if not res.get("found"):
+                return
+            sx, sy = res["soma_xy"]
+            u = res["u"]
+            reach = float(res.get("reach", 200.0))
+            ex, ey = sx + u[0] * reach, sy + u[1] * reach
+            col = colors.get("plot_compare", "#E03131")
+            ax.annotate(
+                "",
+                xy=(ex, ey),
+                xytext=(sx, sy),
+                arrowprops=dict(arrowstyle="-|>,head_width=0.35,head_length=0.55", color=col, lw=2.0),
+                zorder=9,
+            )
+            ax.text(
+                ex, ey,
+                f" {res['speed_m_s']:.2f} m/s (R²={res['r2']:.2f})",
+                color=col, fontsize=7.5, fontweight="bold",
+                ha="left", va="center", zorder=9,
+            )
+        except Exception:
+            logger.debug("Axon overlay skipped", exc_info=True)
 
     def _draw_temporal(self, ei_data_list, cluster_ids, channels):
-        """Render one waveform row per top channel, one trace per cluster."""
+        """Render one waveform row per top channel with linked X-axes & synced time cursor."""
         self.temporal_widget.clear()
+        self._temporal_cursors = []
         colors = self.main_window.get_current_colors()
-        sr = self.main_window.data_manager.sampling_rate
+        sr = float(getattr(self.main_window.data_manager, "sampling_rate", 20_000.0) or 20_000.0)
+        from ..theme import categorical
 
+        first_pi = None
+        cursor_pen = pg.mkPen(
+            colors.get("plot_peak", colors.get("plot_compare", "#E9B520")),
+            width=1.4,
+            style=Qt.DashLine,
+        )
         for i, ch in enumerate(channels):
             pi = pg.PlotItem()
             for side in ("bottom", "left"):
                 pi.getAxis(side).setPen(pg.mkPen(colors["border_default"]))
                 pi.getAxis(side).setTextPen(pg.mkPen(colors["text_secondary"]))
             self.temporal_widget.addItem(pi, i, 0)
+            if first_pi is None:
+                first_pi = pi
+            else:
+                pi.setXLink(first_pi)
 
             for j, ei in enumerate(ei_data_list):
                 t_ms = np.arange(ei.shape[1]) / sr * 1000.0
-                color = pg.intColor(j, hues=max(len(cluster_ids), 1))
+                color = categorical(j, colors)
                 pi.plot(
                     t_ms,
                     ei[ch, :],
@@ -917,19 +1130,87 @@ class EIPanel(QWidget):
                 )
 
             pi.setLabel("left", f"ch {ch}")
-            pi.setLabel("bottom", "Time (ms)")
-            if len(cluster_ids) > 1:
+            if i == len(channels) - 1:
+                pi.setLabel("bottom", "Time (ms)")
+            if len(cluster_ids) > 1 and i == 0:
                 pi.addLegend()
+
+            # Draggable time cursor synced with the spatial EI heatmap frame
+            cur_t = (
+                (self._anim_frame if self._anim_frame >= 0 else self._soma_frame)
+                / sr * 1000.0
+            )
+            cursor = pg.InfiniteLine(pos=cur_t, angle=90, movable=True, pen=cursor_pen)
+            cursor.setVisible(self._anim_frame >= 0)
+            cursor.sigPositionChanged.connect(
+                lambda line, _sr=sr: self._on_temporal_cursor_moved(line, _sr)
+            )
+            pi.addItem(cursor)
+            self._temporal_cursors.append(cursor)
+
+    def _sync_temporal_cursors(self):
+        cursors = self.__dict__.get("_temporal_cursors")
+        if not cursors or self.__dict__.get("_syncing_cursor"):
+            return
+        sr = (
+            float(getattr(self.main_window.data_manager, "sampling_rate", 20_000.0) or 20_000.0)
+            if self.main_window.data_manager
+            else 20_000.0
+        )
+        show = self._anim_frame >= 0 and self.current_view == "Heatmap"
+        t_ms = (self._anim_frame / sr * 1000.0) if self._anim_frame >= 0 else 0.0
+        self._syncing_cursor = True
+        try:
+            for c in cursors:
+                c.setVisible(show)
+                if show:
+                    c.setValue(t_ms)
+        finally:
+            self._syncing_cursor = False
+
+    def _on_temporal_cursor_moved(self, line, sr: float):
+        if self._syncing_cursor or self.n_frames <= 0:
+            return
+        frame = int(np.clip(round(float(line.value()) * sr / 1000.0), 0, self.n_frames - 1))
+        if frame == self._anim_frame:
+            return
+        self._stop_animation()
+        self._anim_frame = frame
+        self.frame_slider.blockSignals(True)
+        self.frame_slider.setValue(frame)
+        self.frame_slider.blockSignals(False)
+        self._sync_max_proj_ui()
+        self._render_anim_frame()
 
     # -----------------------------------------------------------------------
     # Animation
     # -----------------------------------------------------------------------
 
+    def _sync_max_proj_ui(self):
+        is_max = self._anim_frame < 0
+        max_btn = self.__dict__.get("max_proj_btn")
+        if max_btn is not None:
+            max_btn.blockSignals(True)
+            max_btn.setChecked(is_max)
+            max_btn.blockSignals(False)
+        lbl = self.__dict__.get("frame_label")
+        if lbl is None:
+            return
+        if is_max:
+            lbl.setText("Max Proj")
+        else:
+            sr = (
+                float(getattr(self.main_window.data_manager, "sampling_rate", 20_000.0) or 20_000.0)
+                if self.main_window.data_manager
+                else 20_000.0
+            )
+            soma = self.__dict__.get("_soma_frame", 0)
+            rel_ms = (self._anim_frame - soma) / sr * 1000.0
+            lbl.setText(f"f{self._anim_frame} · {rel_ms:+.2f} ms")
+
     def _setup_anim_controls(self):
-        """Enable slider based on current n_frames. Start on the soma frame
-        (the spike), not sample 0 — sample 0 is pre-spike baseline where the
-        EI is essentially flat/noise, which is why a fresh selection used to
-        show an empty map."""
+        """Enable slider based on current n_frames without triggering redundant draw."""
+        self.frame_slider.blockSignals(True)
         if self.n_frames > 0:
             self.frame_slider.setMaximum(self.n_frames - 1)
             start = int(np.clip(self._soma_frame, 0, self.n_frames - 1))
@@ -939,7 +1220,47 @@ class EIPanel(QWidget):
         else:
             self.frame_slider.setEnabled(False)
             self._anim_frame = 0
+        self.frame_slider.blockSignals(False)
         self.play_btn.setText("▶")
+
+    def _step_frame(self, delta: int):
+        if self.n_frames < 1:
+            return
+        self._stop_animation()
+        base = self._soma_frame if self._anim_frame < 0 else self._anim_frame
+        self._anim_frame = int(np.clip(base + delta, 0, self.n_frames - 1))
+        self.frame_slider.blockSignals(True)
+        self.frame_slider.setValue(self._anim_frame)
+        self.frame_slider.blockSignals(False)
+        self._sync_max_proj_ui()
+        self._render_anim_frame()
+
+    def _on_max_proj_clicked(self, checked: bool):
+        self._stop_animation()
+        if checked:
+            self._anim_frame = -1
+        else:
+            self._anim_frame = int(np.clip(self._soma_frame, 0, max(self.n_frames - 1, 0)))
+            self.frame_slider.blockSignals(True)
+            self.frame_slider.setValue(self._anim_frame)
+            self.frame_slider.blockSignals(False)
+        self._sync_max_proj_ui()
+        self._render_anim_frame()
+
+    def _on_speed_changed(self, text: str):
+        mult = {"0.25×": 4.0, "0.5×": 2.0, "1×": 1.0, "2×": 0.5}.get(text, 1.0)
+        self._anim_timer.setInterval(max(15, int(self._ANIM_INTERVAL_MS * mult)))
+
+    def _on_axon_toggled(self, checked: bool):
+        self._show_axon = bool(checked)
+        self._hm_state = None
+        if self.current_ei_data is not None:
+            self._redraw_current_view()
+
+    def _on_shared_scale_toggled(self, checked: bool):
+        self._shared_scale = bool(checked)
+        if self.current_ei_data is not None and self.current_view == "Waveform":
+            self._draw_waveform_frame()
 
     def _toggle_animation(self):
         if self._anim_playing:
@@ -956,8 +1277,12 @@ class EIPanel(QWidget):
 
     def _stop_animation(self):
         self._anim_playing = False
-        self._anim_timer.stop()
-        self.play_btn.setText("▶")
+        timer = self.__dict__.get("_anim_timer")
+        if timer is not None:
+            timer.stop()
+        play_btn = self.__dict__.get("play_btn")
+        if play_btn is not None:
+            play_btn.setText("▶")
 
     def _anim_step(self):
         # Sweep a window bracketing the soma spike rather than the whole
@@ -988,13 +1313,7 @@ class EIPanel(QWidget):
 
     def _on_frame_slider(self, value: int):
         self._anim_frame = value
-        sr = (
-            self.main_window.data_manager.sampling_rate
-            if self.main_window.data_manager
-            else 20000
-        )
-        t_ms = value / sr * 1000.0
-        self.frame_label.setText(f"t: {t_ms:.2f} ms")
+        self._sync_max_proj_ui()
         self._render_anim_frame()
 
     def _active_overlay_index(self) -> int:
@@ -1010,8 +1329,10 @@ class EIPanel(QWidget):
         force the canvas back to Heatmap even when the user is in
         Waveform view."""
         if self.current_view == "Waveform":
+            self._hm_state = None
             self._draw_waveform_frame()
         elif self.current_view == "3D":
+            self._hm_state = None
             if self.current_ei_data is not None:
                 ch_pos = self._resolve_channel_positions()
                 ei = self.current_ei_data[self._active_overlay_index()]
@@ -1025,45 +1346,62 @@ class EIPanel(QWidget):
         if self.current_view != "Heatmap":
             return
         self._draw_heatmap_frame(self._anim_frame)
-        sr = (
-            self.main_window.data_manager.sampling_rate
-            if self.main_window.data_manager
-            else 20000
-        )
-        t_ms = self._anim_frame / sr * 1000.0
-        self.frame_label.setText(f"t: {t_ms:.2f} ms")
+        self._sync_max_proj_ui()
 
     # -----------------------------------------------------------------------
     # Canvas interaction
     # -----------------------------------------------------------------------
 
     def _on_canvas_hover(self, event):
-        if event.inaxes is None or self.main_window.data_manager is None:
+        if (
+            event.inaxes is None
+            or event.xdata is None
+            or event.ydata is None
+            or self.main_window.data_manager is None
+        ):
+            return
+        # Ignore colorbar axes
+        axes = self.spatial_canvas.fig.axes
+        if axes and event.inaxes is not axes[0]:
             return
         ch_pos = self._resolve_channel_positions()
+        if ch_pos is None or len(ch_pos) == 0:
+            return
         mouse = np.array([[event.xdata, event.ydata]])
         dists = np.linalg.norm(ch_pos - mouse, axis=1)
-        nearest = dists.argmin()
+        nearest = int(dists.argmin())
         if dists[nearest] < 20:
             ei_amp = ""
             if self.current_ei_data:
-                amp = np.abs(self.current_ei_data[0][nearest, :]).max()
-                ei_amp = f"  |  amp {amp:.1f} µV"
+                ei_cur = self.current_ei_data[self._active_overlay_index()]
+                if nearest < ei_cur.shape[0]:
+                    amp = np.abs(ei_cur[nearest, :]).max()
+                    ei_amp = f"  |  amp {amp:.1f} µV"
             self.main_window.status_bar.showMessage(f"Channel {nearest}{ei_amp}")
         else:
             self.main_window.status_bar.clearMessage()
 
     def _on_canvas_click(self, event):
         """Click on spatial map → promote nearest electrode to temporal panel."""
-        if event.inaxes is None or self.current_ei_data is None:
+        if (
+            event.inaxes is None
+            or event.xdata is None
+            or event.ydata is None
+            or self.current_ei_data is None
+        ):
+            return
+        axes = self.spatial_canvas.fig.axes
+        if axes and event.inaxes is not axes[0]:
             return
         if event.button != 1:
             return
         ch_pos = self._resolve_channel_positions()
+        if ch_pos is None or len(ch_pos) == 0:
+            return
         mouse = np.array([[event.xdata, event.ydata]])
         dists = np.linalg.norm(ch_pos - mouse, axis=1)
         nearest = int(dists.argmin())
-        if dists[nearest] > 40:
+        if not np.isfinite(dists[nearest]) or dists[nearest] > 40:
             return
 
         # Rebuild channel list with clicked channel at index 0
@@ -1074,6 +1412,7 @@ class EIPanel(QWidget):
             current.remove(nearest)
         new_channels = np.array([nearest] + current[:2], dtype=int)
         self.current_channels = new_channels
+        self._hm_state = None
         self._redraw_current_view()
         self._draw_temporal(
             self.current_ei_data, self.current_cluster_ids, new_channels
@@ -1086,10 +1425,21 @@ class EIPanel(QWidget):
     def _on_view_changed(self, text: str):
         if text not in ("Heatmap", "3D", "Waveform"):
             return
+        if text != "Heatmap":
+            self._stop_animation()
         self.current_view = text
         self.spatial_stack.setCurrentIndex(1 if text == "3D" else 0)
+        ss_btn = self.__dict__.get("shared_scale_btn")
+        if ss_btn is not None:
+            ss_btn.setVisible(
+                text == "Waveform"
+                and self.current_ei_data is not None
+                and len(self.current_ei_data) > 1
+            )
+        self._hm_state = None
         if self.current_ei_data is not None:
             self._redraw_current_view()
+            self._sync_temporal_cursors()
 
     # -----------------------------------------------------------------------
     # Waveform view
@@ -1177,7 +1527,15 @@ class EIPanel(QWidget):
         # from the soma. Only used in single-cluster mode; multi-cluster uses
         # one solid colour per cluster to keep them distinguishable.
         lat_cmap = _get_cmap("plasma")
-        cluster_solid = ["#00e5ff", "#ff9800", "#69ff47", "#ff4081"]
+        from ..theme import categorical
+        cluster_solid = [categorical(k, colors_ui) for k in range(max(len(self.current_ei_data), 4))]
+
+        # Shared scale across overlaid clusters when Shared Scale is enabled
+        shared_gmax = (
+            max((float(np.max(np.abs(e))) for e in self.current_ei_data), default=0.0)
+            if (multi and self._shared_scale)
+            else 0.0
+        )
 
         for i, (ei_arr, cid) in enumerate(
             zip(self.current_ei_data, self.current_cluster_ids)
@@ -1188,13 +1546,10 @@ class EIPanel(QWidget):
             T = ei.shape[1]
             soma_idx = int(np.clip(self._soma_frame, 0, T - 1))
 
-            # The EI is a spike-triggered average — already smooth and
-            # baseline-referenced. We plot ei as-is; the only question is which
-            # channels carry real signal (to draw) vs. baseline (to draw
-            # faint).
-            gmax = float(np.max(np.abs(ei)))
-            if gmax <= 0:
+            gmax_self = float(np.max(np.abs(ei)))
+            if gmax_self <= 0:
                 continue
+            gmax = shared_gmax if (multi and self._shared_scale and shared_gmax > 0) else gmax_self
             p2p = ei.max(axis=1) - ei.min(axis=1)
             p2p_max = float(p2p.max()) + 1e-12
 
@@ -1278,10 +1633,12 @@ class EIPanel(QWidget):
                 ax.add_collection(lc)
                 self._waveform_artists.append(lc)
 
-            # reference / soma channel drawn last, bold and bright, on top
+            # reference / soma channel drawn last, bold and theme-safe, on top
             if ref_seg is not None:
                 ref_color = (
-                    cluster_solid[i % len(cluster_solid)] if multi else "#ffffff"
+                    cluster_solid[i % len(cluster_solid)]
+                    if multi
+                    else colors_ui["text_primary"]
                 )
                 (line,) = ax.plot(
                     ref_seg[:, 0], ref_seg[:, 1],
@@ -1297,6 +1654,9 @@ class EIPanel(QWidget):
                         linewidth=1.2, alpha=0.8, zorder=7,
                     )
                 )
+
+            if not multi and self._show_axon:
+                self._draw_axon_overlay(ax, ei, pos, pitch, colors_ui)
 
             # latency colourbar (single-cluster only — it's what reveals the
             # axon propagation direction/speed)
@@ -1328,37 +1688,40 @@ class EIPanel(QWidget):
                 color=colors_ui["text_secondary"], fontsize=7,
                 ha="center", va="top", zorder=9,
             )
-            # amplitude reference. Because the vertical scale is compressed
-            # (gamma=0.55), the full box height corresponds to the soma peak
-            # while the half-height mark corresponds to gmax*0.5**(1/gamma).
-            # Label both so the compression is legible rather than misleading.
-            gmax0 = float(np.max(np.abs(self.current_ei_data[0])))
+            # Amplitude reference: y_scaled = sign(ei) * (|ei|/gmax)^0.7 * (box_h * 0.55)
+            # So bar_h = box_h * 0.55 equals peak amplitude gmax0 (1:1 accurate!).
+            gmax0 = (
+                shared_gmax
+                if (multi and self._shared_scale and shared_gmax > 0)
+                else float(np.max(np.abs(self.current_ei_data[0])))
+            )
+            bar_h = box_h * 0.55
             half_uv = gmax0 * (0.5 ** (1.0 / 0.7))
             x1 = x0 + pitch * 2.5
             ax.plot(
-                [x1, x1], [y0, y0 + box_h], color=colors_ui["text_secondary"],
+                [x1, x1], [y0, y0 + bar_h], color=colors_ui["text_secondary"],
                 linewidth=1.5, zorder=9,
             )
             ax.plot(
                 [x1 - pitch * 0.06, x1 + pitch * 0.06],
-                [y0 + box_h / 2, y0 + box_h / 2],
+                [y0 + bar_h / 2, y0 + bar_h / 2],
                 color=colors_ui["text_secondary"], linewidth=1.0, zorder=9,
             )
             ax.text(
-                x1 + pitch * 0.15, y0 + box_h,
+                x1 + pitch * 0.15, y0 + bar_h,
                 f"{gmax0:.0f} µV",
                 color=colors_ui["text_secondary"], fontsize=7,
                 ha="left", va="center", zorder=9,
             )
             ax.text(
-                x1 + pitch * 0.15, y0 + box_h / 2,
+                x1 + pitch * 0.15, y0 + bar_h / 2,
                 f"{half_uv:.0f} µV",
                 color=colors_ui["text_secondary"], fontsize=6.5,
                 ha="left", va="center", zorder=9, alpha=0.8,
             )
             ax.text(
-                x1 - pitch * 0.15, y0 + box_h * 1.12,
-                "√-compressed",
+                x1 - pitch * 0.15, y0 + bar_h * 1.18,
+                "γ=0.7",
                 color=colors_ui["text_secondary"], fontsize=6, alpha=0.7,
                 ha="left", va="center", zorder=9, style="italic",
             )
@@ -1366,9 +1729,18 @@ class EIPanel(QWidget):
             pass
 
         cluster_str = ", ".join(str(c) for c in self.current_cluster_ids)
+        pair_txt = ""
+        if len(self.current_ei_data) == 2:
+            a = np.max(np.abs(self.current_ei_data[0]), axis=1)
+            b = np.max(np.abs(self.current_ei_data[1]), axis=1)
+            n_min = min(len(a), len(b))
+            denom = float(np.linalg.norm(a[:n_min]) * np.linalg.norm(b[:n_min]))
+            if denom > 0:
+                r_cos = float(np.dot(a[:n_min], b[:n_min]) / denom)
+                pair_txt = f"  ·  EI cos r = {r_cos:.3f}"
         self.spatial_canvas.fig.suptitle(
             f"EI waveforms — cluster{'s' if len(self.current_cluster_ids) > 1 else ''} "
-            f"{cluster_str}",
+            f"{cluster_str}{pair_txt}",
             color=colors_ui["text_primary"],
             fontsize=13,
         )
@@ -1396,6 +1768,8 @@ class EIPanel(QWidget):
         if idx < 0:
             return
         self.overlay_index = idx
+        self._global_ei_scale = None
+        self._hm_state = None
         self._redraw_current_view()
 
     def _on_overlay_left(self):
@@ -1556,7 +1930,9 @@ class EIPanel(QWidget):
     def _on_tracer_cluster_selected(self, cid: int) -> None:
         """Jump to a cluster chosen from the Cell Tracer results table."""
         mw = self.main_window
-        if hasattr(mw, "_select_cluster_by_id"):
+        if hasattr(mw, "focus_cluster"):
+            mw.focus_cluster(cid)
+        elif hasattr(mw, "_select_cluster_by_id"):
             mw._select_cluster_by_id(cid)
         elif hasattr(mw, "select_cluster"):
             mw.select_cluster(cid)

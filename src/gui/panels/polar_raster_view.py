@@ -109,10 +109,20 @@ class PolarRasterView(QWidget):
     # ── public API ────────────────────────────────────────────────────────
 
     def set_rasters(self, rasters_by_dir, timing, highlight_dir=None):
-        """Show one raster per direction. ``rasters_by_dir``: {deg: [s arrays]}."""
+        """Show one raster per direction. ``rasters_by_dir``: {deg: [s arrays]}.
+
+        ``highlight_dir`` may be a single degree value (DS) or a sequence of
+        degree values (OS: both opposing directions).
+        """
         c = self._colors
         dirs = sorted(rasters_by_dir)
         self._directions = dirs
+        if highlight_dir is None:
+            hl_dirs = []
+        elif isinstance(highlight_dir, (list, tuple, set)):
+            hl_dirs = [float(h) for h in highlight_dir if h is not None and np.isfinite(h)]
+        else:
+            hl_dirs = [float(highlight_dir)] if np.isfinite(highlight_dir) else []
         pre = float(timing.get("pre_s", 0.0))
         stim = float(timing.get("stim_s", 0.0))
         tail = float(timing.get("tail_s", 0.0))
@@ -121,7 +131,7 @@ class PolarRasterView(QWidget):
             plot, region, ticks = self._raster(i)
             trials = rasters_by_dir[d]
             x, y = raster_segments(trials)
-            is_hl = highlight_dir is not None and _same_direction(d, highlight_dir)
+            is_hl = any(_same_direction(d, h) for h in hl_dirs)
             color = c.get("plot_compare", "#E03131") if is_hl else c.get("text_primary", "#ddd")
             ticks.setPen(pg.mkPen(color, width=1))
             ticks.setData(x, y, connect="pairs")

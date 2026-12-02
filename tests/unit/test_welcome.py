@@ -50,7 +50,11 @@ def test_empty_stimulus_tabs_say_what_would_fill_them():
     from src.gui import empty_states
     for kind, key in (("chirp", "Chirp"), ("grating", "DSOS"), ("contrast", "contrast")):
         text = empty_states.no_stimulus(kind)
-        assert key in text and "ksfiles/" in text and "Map Reference Run" in text
+        assert key in text and "ksfiles/" in text
+        if kind != "contrast":
+            assert "Match Runs" in text
+        else:
+            assert "Match Runs" not in text
     # the names it promises match what DataManager actually searches for
     globs = DataManager._ANALYSIS_GLOBS
     assert globs["chirp"] == ("*Chirp*.npy",) and "*DSOS*.npy" in globs["grating"]

@@ -2,7 +2,8 @@ from __future__ import annotations
 from qtpy.QtCore import QEvent, QObject
 from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
-    QAbstractSpinBox, QApplication, QLineEdit, QPlainTextEdit, QTextEdit, QWidget,
+    QAbstractButton, QAbstractSpinBox, QApplication, QLineEdit, QPlainTextEdit,
+    QTextEdit, QWidget,
 )
 from typing import TYPE_CHECKING
 
@@ -22,9 +23,19 @@ class KeyForwarder(QObject):
         """Only keys meant for the main window's plots and lists (PLAN.md Q39).
 
         A dialog (Feature Extraction, a message box, the group picker), an
-        open menu, and a text field keep their own keys; only Up/Down in the
-        sidebar search bar still move the cell list, so search → arrow works.
+        open menu, a welcome/loading state, and a text field keep their own
+        keys; only Up/Down in the sidebar search bar still move the cell list,
+        so search → arrow works.
         """
+        # Do not fire dataset shortcuts on the Welcome page or while busy loading
+        stack = getattr(self.main_window, "central_stack", None)
+        central = getattr(self.main_window, "central_widget", None)
+        if stack is not None and central is not None:
+            if stack.currentWidget() is not central:
+                return False
+        if central is not None and not central.isEnabled():
+            return False
+
         app = QApplication.instance()
         if app is not None and app.activePopupWidget() is not None:
             return False
@@ -40,13 +51,37 @@ class KeyForwarder(QObject):
         if event.type() == QEvent.KeyPress:
             if not self._is_main_window_key(obj, event.key()):
                 return False
-            if event.key() == Qt.Key_Space:
+            mods = event.modifiers() & (
+                Qt.ControlModifier | Qt.ShiftModifier | Qt.AltModifier | Qt.MetaModifier
+            )
+            if event.key() == Qt.Key_Space and mods == Qt.NoModifier:
+                app = QApplication.instance()
+                focused = app.focusWidget() if app is not None else None
+                if isinstance(focused, QAbstractButton):
+                    return False
                 self.main_window.similarity_panel.handle_spacebar()
                 return True
-            elif event.key() in (Qt.Key_Left, Qt.Key_Right):
-                self.main_window.ei_panel.keyPressEvent(event)
-                return True
-            elif event.key() in (Qt.Key_Up, Qt.Key_Down):
+            elif event.key() in (Qt.Key_Left, Qt.Key_Right) and mods == Qt.NoModifier:
+                tabs = getattr(self.main_window, "analysis_tabs", None)
+                active = tabs.currentWidget() if tabs is not None else None
+                if active is getattr(self.main_window, "ei_panel", None):
+                    self.main_window.ei_panel.keyPressEvent(event)
+                    return True
+                if active is getattr(self.main_window, "sta_panel", None):
+                    if event.key() == Qt.Key_Left:
+                        self.main_window.sta_panel.prev_sta_frame()
+                    else:
+                        self.main_window.sta_panel.next_sta_frame()
+                    return True
+                if active is getattr(self.main_window, "raw_panel", None):
+                    step_fn = getattr(self.main_window.raw_panel, "_step_spike", None)
+                    if callable(step_fn):
+                        step_fn(-1 if event.key() == Qt.Key_Left else 1)
+                        return True
+                    self.main_window.raw_panel.keyPressEvent(event)
+                    return True
+                return False
+            elif event.key() in (Qt.Key_Up, Qt.Key_Down) and mods == Qt.NoModifier:
                 current_view = self.main_window.view_stack.currentWidget()
                 if current_view is self.main_window.tree_view:
                     self.main_window._move_selection_in_view(
@@ -59,10 +94,11 @@ class KeyForwarder(QObject):
                 return True
             # Ctrl+<letter> marks the status. Noisy is Ctrl+Shift+N: Ctrl+S
             # saves the classification (docs/specs/ux_ui_redesign.md AC18).
-            elif event.modifiers() & Qt.ControlModifier:
-                if event.key() == Qt.Key_N and event.modifiers() & Qt.ShiftModifier:
-                    status = "Noisy"
-                elif event.key() == Qt.Key_D:
+            elif mods == (Qt.ControlModifier | Qt.ShiftModifier) and event.key() == Qt.Key_N:
+                self.main_window.similarity_panel._mark_status("Noisy")
+                return True
+            elif mods == Qt.ControlModifier:
+                if event.key() == Qt.Key_D:
                     status = "Duplicate"
                 elif event.key() == Qt.Key_C:
                     status = "Clean"

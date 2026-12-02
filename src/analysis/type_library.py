@@ -146,9 +146,16 @@ def _load_cache(path: Path) -> Dict[str, dict]:
 
 def _save_cache(path: Path, runs: Dict[str, dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp.npz")
-    np.savez_compressed(tmp, version=CACHE_VERSION, runs=np.array(runs, dtype=object))
-    os.replace(tmp, path)
+    tmp = path.with_name(f".{path.stem}.{os.getpid()}.{threading.get_ident()}.tmp.npz")
+    try:
+        np.savez_compressed(tmp, version=CACHE_VERSION, runs=np.array(runs, dtype=object))
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def build_library(root: str = DEFAULT_ROOT, cache_path: Optional[Path] = None,
@@ -243,7 +250,7 @@ def assemble(runs: Dict[str, dict], exclude_runs=()) -> Library:
             notes.append(f"{f}: {disagree:.0%} of its labelled cells have the opposite ON/OFF "
                          f"of their STA — left out (ON/OFF labels probably swapped).")
             continue
-        p = f.split(os.sep)[-4] if len(f.split(os.sep)) >= 4 else f
+        p = prep_of(f) or (Path(f).parts[-4] if len(Path(f).parts) >= 4 else f)
         for i in range(len(d["y"])):
             key = (p, np.round(d["X"][i], 6).tobytes())
             if key in seen:

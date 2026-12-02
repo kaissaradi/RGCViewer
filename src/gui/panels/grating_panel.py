@@ -413,11 +413,16 @@ class GratingPanel(QWidget):
             return  # already in flight, just wait for its finished signal
 
         dm = self.main_window.data_manager
+        dm_gen = getattr(dm, "generation", None)
         thread = QThread()
         worker = GratingComputeWorker(dm, cluster_id)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        worker.finished.connect(self._on_grating_computed)
+        worker.finished.connect(
+            lambda cid, ok, msg, _dm=dm, _gen=dm_gen: self._on_grating_computed(
+                cid, ok, msg, _dm=_dm, _gen=_gen
+            )
+        )
         worker.finished.connect(thread.quit)
         # IMPORTANT: only drop the Python reference to `thread` (and delete
         # it) once thread.finished fires — i.e. once the QThread has
@@ -435,14 +440,18 @@ class GratingPanel(QWidget):
         self._pending_workers[cluster_id] = (thread, worker)
         thread.start()
 
-    def _on_grating_computed(self, cluster_id, success, message):
+    def _on_grating_computed(self, cluster_id, success, message, _dm=None, _gen=None):
         # Note: do NOT pop _pending_workers here. That happens on
         # thread.finished (see _ensure_computing) so we never delete a
         # QThread wrapper while the thread itself is still winding down.
 
-        # Stale-result guard: only repaint if the user is still looking at
-        # this cluster (they may have clicked to a different one while the
-        # permutation test was running).
+        # Stale-result guard: only repaint if still on the same dataset & cluster.
+        cur_dm = getattr(self.main_window, "data_manager", None)
+        if _dm is not None and (
+            cur_dm is not _dm
+            or (_gen is not None and getattr(cur_dm, "generation", None) != _gen)
+        ):
+            return
         if self._current_cluster_id != cluster_id:
             return
 
@@ -605,8 +614,11 @@ class GratingPanel(QWidget):
             f"OSI: {self._fmt(osi)} (p={self._fmt(osi_p, 3)})   "
             f"Pref. {'dir' if classification == 'DS' else 'ori'}: {self._fmt(pref_angle, 0)}°"
         )
-        self._draw_pref_spoke(display_entry, pref_dir)
-        self._draw_rasters(cluster_id, display_cond, display_entry, pref_dir)
+        self._draw_pref_spoke(display_entry, pref_angle, classification=classification)
+        self._draw_rasters(
+            cluster_id, display_cond, display_entry, pref_angle,
+            classification=classification,
+        )
         self._update_units_label(display_entry)
 
     def _cond_label(self, cond, entry=None):
@@ -679,19 +691,26 @@ class GratingPanel(QWidget):
         )
 
     # -- Preferred-direction spoke and rasters ----------------------------
-    def _draw_pref_spoke(self, entry, pref_dir_deg):
-        if pref_dir_deg is None or not np.isfinite(pref_dir_deg):
+    def _draw_pref_spoke(self, entry, pref_deg, classification="DS"):
+        if (
+            classification == "none"
+            or pref_deg is None
+            or not np.isfinite(pref_deg)
+        ):
             self._polar_pref_line.setData([], [])
             return
         mean_resp = np.asarray(entry.get("mean_response", []), dtype=float)
         r_max = np.nanmax(mean_resp) if mean_resp.size else 1.0
         r_max = r_max if np.isfinite(r_max) and r_max > 0 else 1.0
-        theta = math.radians(pref_dir_deg)
-        self._polar_pref_line.setData(
-            [0, r_max * math.cos(theta)], [0, r_max * math.sin(theta)]
-        )
+        theta = math.radians(pref_deg)
+        dx, dy = r_max * math.cos(theta), r_max * math.sin(theta)
+        if classification == "OS":
+            # Orientation-selective: draw double-ended axis (pref_ori <-> pref_ori + 180 deg)
+            self._polar_pref_line.setData([-dx, dx], [-dy, dy])
+        else:
+            self._polar_pref_line.setData([0, dx], [0, dy])
 
-    def _draw_rasters(self, cluster_id, cond, entry, pref_dir_deg):
+    def _draw_rasters(self, cluster_id, cond, entry, pref_deg, classification="DS"):
         dm = self.main_window.data_manager
         raw, trials = None, None
         if self._borrowed is not None:
@@ -713,9 +732,18 @@ class GratingPanel(QWidget):
         timing = rasters.pop("_timing", {})
         highlight = None
         dirs = np.asarray(entry.get("directions_deg", []), dtype=float)
-        if dirs.size and pref_dir_deg is not None and np.isfinite(pref_dir_deg):
-            gap = np.abs(((dirs - pref_dir_deg + 180.0) % 360.0) - 180.0)
-            highlight = float(dirs[int(np.argmin(gap))])
+        if (
+            classification != "none"
+            and dirs.size
+            and pref_deg is not None
+            and np.isfinite(pref_deg)
+        ):
+            targets = [pref_deg, (pref_deg + 180.0) % 360.0] if classification == "OS" else [pref_deg]
+            hl_list = []
+            for target in targets:
+                gap = np.abs(((dirs - target + 180.0) % 360.0) - 180.0)
+                hl_list.append(float(dirs[int(np.argmin(gap))]))
+            highlight = hl_list if len(hl_list) > 1 else hl_list[0]
         self.raster_view.set_rasters(rasters, timing, highlight_dir=highlight)
 
     def _render_legend(self, conditions, best_cond, data):
@@ -782,6 +810,14 @@ class GratingPanel(QWidget):
             ring_label.setPos(r_max * frac * math.cos(ang), r_max * frac * math.sin(ang))
             self.polar_plot.addItem(ring_label)
             self._polar_grid_items.append(ring_label)
+
+        # Subtle compass angle labels (0° / 90° / 180° / 270°) so analyzed-only runs stay legible
+        for deg, anchor in ((0, (0, 0.5)), (90, (0.5, 1)), (180, (1, 0.5)), (270, (0.5, 0))):
+            rad = math.radians(deg)
+            lbl = pg.TextItem(f"{deg}°", color=colors["text_tertiary"], anchor=anchor)
+            lbl.setPos(r_max * 1.04 * math.cos(rad), r_max * 1.04 * math.sin(rad))
+            self.polar_plot.addItem(lbl)
+            self._polar_grid_items.append(lbl)
 
         for i, cond in enumerate(conditions):
             entry = data[cond]
@@ -861,7 +897,8 @@ class GratingPanel(QWidget):
 
         order = np.argsort(best_dirs)
         best_dirs_sorted = best_dirs[order]
-        best_resp_sorted = np.clip(best_resp[order], 0, None)
+        # Preserve negative Δ-rate inhibition on linear bar chart (only replace NaN with 0)
+        best_resp_sorted = np.nan_to_num(best_resp[order], nan=0.0)
 
         # Bar width: fraction of the smallest gap between adjacent directions,
         # falling back to a fixed width if there's only one direction.

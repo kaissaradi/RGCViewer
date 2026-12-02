@@ -25,9 +25,8 @@ Usage (from GUI):
 from __future__ import annotations
 
 import json
-import hashlib
 import logging
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -192,18 +191,20 @@ def _extract_ei_matrix(
 
         ei = ei_arr.copy().astype(np.float64)
 
-        # Remove top-N channels (axon cap artifact, same as ei_corr)
-        if n_removed_channels > 0:
-            max_per_ch = np.max(ei, axis=1)
-            remove_idx = np.argsort(max_per_ch)[-n_removed_channels:]
-            ei = np.delete(ei, remove_idx, axis=0)
+        # Mask out top-N channels (axon cap artifact) WITHOUT deleting rows, so
+        # electrode indices stay aligned across cells during correlation.
+        if n_removed_channels > 0 and ei.shape[0] > n_removed_channels:
+            amp_per_ch = np.max(np.abs(ei), axis=1)
+            remove_idx = np.argsort(amp_per_ch)[-n_removed_channels:]
+            ei[remove_idx, :] = 0.0
 
-        # Threshold: zero out sub-threshold electrodes (MATLAB-style)
-        max_per_ch = np.max(ei, axis=1)
-        ei[max_per_ch < electrode_threshold] = 0
+        # Threshold: zero out sub-threshold electrodes using absolute amplitude
+        # (extracellular somatic spikes are predominantly negative troughs).
+        amp_per_ch = np.max(np.abs(ei), axis=1)
+        ei[amp_per_ch < electrode_threshold] = 0.0
 
         # Check significant electrode count
-        n_sig = np.sum(max_per_ch >= electrode_threshold)
+        n_sig = int(np.sum(amp_per_ch >= electrode_threshold))
         if n_sig < significant_electrodes:
             excluded_ids.append(int(cell_id))
             continue

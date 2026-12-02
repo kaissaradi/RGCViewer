@@ -210,7 +210,7 @@ def _retire_inflight_load(main_window):
                     worker.stop()
                 except RuntimeError:
                     pass
-            for signal_name in ("finished", "progress", "error"):
+            for signal_name in ("finished", "progress", "error", "features_ready"):
                 signal = getattr(worker, signal_name, None)
                 if signal is None:
                     continue
@@ -390,12 +390,9 @@ def load_directory(main_window, kilosort_dir=None, dat_file=None):
 
     # 3. Connect Signals
     main_window.ks_load_thread.started.connect(main_window.ks_load_worker.run)
-    # Blocking so each "Checking for…" actually paints before the worker
-    # continues. Queued progress arrives in a burst after the scan, which
-    # is why those messages never flashed.
     main_window.ks_load_worker.progress.connect(
         lambda msg: _show_load_progress(main_window, msg),
-        Qt.BlockingQueuedConnection,
+        Qt.QueuedConnection,
     )
 
     # Connect the finished signal to our new UI-thread cleanup function
@@ -702,7 +699,7 @@ def _on_kilosort_loaded(main_window, success, message, ks_dir_name, dat_file):
         # VisionLoadWorker is already imported at the top of this module
         main_window.vision_load_thread = QThread()
         main_window.vision_load_worker = VisionLoadWorker(
-            main_window.data_manager, auto_dir
+            main_window.data_manager, auto_dir, dataset_name=auto_dataset
         )
         main_window.vision_load_worker.moveToThread(main_window.vision_load_thread)
         main_window.vision_load_thread.started.connect(
@@ -710,7 +707,7 @@ def _on_kilosort_loaded(main_window, success, message, ks_dir_name, dat_file):
         )
         main_window.vision_load_worker.progress.connect(
             lambda msg: _show_load_progress(main_window, msg),
-            Qt.BlockingQueuedConnection,
+            Qt.QueuedConnection,
         )
         main_window.vision_load_worker.finished.connect(
             lambda success, msg, is_partial: _on_vision_loaded(
@@ -775,7 +772,7 @@ def _start_stimulus_analysis_load(main_window, phase_already_claimed=False):
     )
     main_window.analysis_load_worker.progress.connect(
         lambda msg: _show_load_progress(main_window, msg),
-        Qt.BlockingQueuedConnection,
+        Qt.QueuedConnection,
     )
     main_window.analysis_load_worker.finished.connect(
         lambda success, msg: _on_stimulus_analyses_loaded(main_window, success, msg)
@@ -783,19 +780,44 @@ def _start_stimulus_analysis_load(main_window, phase_already_claimed=False):
     main_window.analysis_load_thread.start()
 
 
+def _finish_load_thread(main_window, thread_attr: str, worker_attr: str, label: str):
+    """Quit a completed load QThread cleanly without unsafe terminate()."""
+    thread = getattr(main_window, thread_attr, None)
+    if thread is not None:
+        try:
+            thread.quit()
+            if not thread.wait(2000):
+                logger.warning("%s thread didn't exit cleanly; retiring safely", label)
+                retired = getattr(main_window, "_retired_load_threads", None)
+                if retired is None:
+                    retired = []
+                    main_window._retired_load_threads = retired
+                retired.append(thread)
+                try:
+                    thread.finished.connect(
+                        lambda t=thread: retired.remove(t) if t in retired else None
+                    )
+                    thread.finished.connect(thread.deleteLater)
+                except Exception:
+                    pass
+        except RuntimeError:
+            pass
+        setattr(main_window, thread_attr, None)
+
+    worker = getattr(main_window, worker_attr, None)
+    if worker is not None:
+        try:
+            worker.deleteLater()
+        except RuntimeError:
+            pass
+        setattr(main_window, worker_attr, None)
+
+
 def _on_stimulus_analyses_loaded(main_window, success, message):
     """Attach chirp columns and re-gate UMAP once the .npy files are in RAM."""
-    if hasattr(main_window, "analysis_load_thread") and main_window.analysis_load_thread:
-        main_window.analysis_load_thread.quit()
-        if not main_window.analysis_load_thread.wait(2000):
-            logger.warning("Analysis load thread didn't exit cleanly, terminating")
-            main_window.analysis_load_thread.terminate()
-            main_window.analysis_load_thread.wait(500)
-        main_window.analysis_load_thread = None
-
-    if hasattr(main_window, "analysis_load_worker") and main_window.analysis_load_worker:
-        main_window.analysis_load_worker.deleteLater()
-        main_window.analysis_load_worker = None
+    _finish_load_thread(
+        main_window, "analysis_load_thread", "analysis_load_worker", "Analysis load"
+    )
 
     if not success:
         main_window.status_bar.showMessage(
@@ -876,27 +898,23 @@ def _fill_native_channels(main_window):
 
 def _on_vision_native_loaded(main_window, success, message, vision_dir_name):
     """Cleanup and GUI update after StandaloneVisionWorker finishes."""
-
-    # --- Safe thread/worker cleanup (mirrors _on_vision_loaded pattern) ---
-    if hasattr(main_window, "vision_load_thread") and main_window.vision_load_thread:
-        main_window.vision_load_thread.quit()
-        if not main_window.vision_load_thread.wait(2000):
-            logger.warning("Vision native load thread didn't exit cleanly, terminating")
-            main_window.vision_load_thread.terminate()
-            main_window.vision_load_thread.wait(500)
-        main_window.vision_load_thread = None
-
-    if hasattr(main_window, "vision_load_worker") and main_window.vision_load_worker:
-        main_window.vision_load_worker.deleteLater()
-        main_window.vision_load_worker = None
+    _finish_load_thread(
+        main_window, "vision_load_thread", "vision_load_worker", "Vision native load"
+    )
 
     # --- Always re-enable UI, even on failure ---
     main_window.central_widget.setEnabled(True)
 
     if not success:
-        QMessageBox.critical(main_window, "Loading Error", message)
         main_window.status_bar.showMessage("Loading failed.", 5000)
+        _crit = QMessageBox.critical
+        QTimer.singleShot(
+            0, lambda _fn=_crit: _fn(main_window, "Loading Error", message)
+        )
         return
+
+    if getattr(main_window, "data_manager", None) is not None:
+        main_window.data_manager.main_window = main_window
 
     # --- Raw tab: no .bin in Vision-native mode, so it shows spike rasters (Q38) ---
     main_window.analysis_tabs.setTabEnabled(
@@ -1250,6 +1268,17 @@ def load_vision_directory(main_window):
 
     # PATH B: Append Vision to Kilosort (Standard flow)
     else:
+        # Guard against overwriting an already-running Vision load thread
+        existing_vt = getattr(main_window, "vision_load_thread", None)
+        try:
+            if existing_vt is not None and existing_vt.isRunning():
+                main_window.central_widget.setEnabled(True)
+                main_window.status_bar.showMessage(
+                    "Vision data is already loading; wait for it to finish.", 5000
+                )
+                return
+        except RuntimeError:
+            pass
         main_window.status_bar.showMessage(
             "Appending Vision data to Kilosort dataset..."
         )
@@ -1274,25 +1303,16 @@ def load_vision_directory(main_window):
     main_window.vision_load_thread.started.connect(main_window.vision_load_worker.run)
     main_window.vision_load_worker.progress.connect(
         lambda msg: _show_load_progress(main_window, msg),
-        Qt.BlockingQueuedConnection,
+        Qt.QueuedConnection,
     )
     main_window.vision_load_thread.start()
 
 
 def _on_vision_loaded(main_window, success, message, is_partial):
     """Callback triggered on the UI thread when VisionLoadWorker finishes."""
-    # Properly cleanup the thread and worker
-    if hasattr(main_window, "vision_load_thread") and main_window.vision_load_thread:
-        main_window.vision_load_thread.quit()
-        if not main_window.vision_load_thread.wait(2000):
-            logger.warning("Vision load thread didn't exit cleanly, terminating")
-            main_window.vision_load_thread.terminate()
-            main_window.vision_load_thread.wait(500)
-        main_window.vision_load_thread = None
-
-    if hasattr(main_window, "vision_load_worker") and main_window.vision_load_worker:
-        main_window.vision_load_worker.deleteLater()
-        main_window.vision_load_worker = None
+    _finish_load_thread(
+        main_window, "vision_load_thread", "vision_load_worker", "Vision load"
+    )
 
     # No unlock here. During an ordinary open this runs while the load is still
     # in progress; _finalize_dataset_load hands the window back once every
@@ -1312,16 +1332,26 @@ def _on_vision_loaded(main_window, success, message, is_partial):
         main_window.status_bar.showMessage(
             f"Loaded partial Vision data: {message}", 5000
         )
-        QMessageBox.warning(
-            main_window,
-            "Vision Loading Warning",
-            f"Could not load all Vision data, but some files were found.\n{message}",
+        _warn = QMessageBox.warning
+        QTimer.singleShot(
+            0,
+            lambda _fn=_warn: _fn(
+                main_window,
+                "Vision Loading Warning",
+                f"Could not load all Vision data, but some files were found.\n{message}",
+            ),
         )
     else:
-        QMessageBox.critical(main_window, "Vision Loading Error", message)
         main_window.status_bar.showMessage("Vision loading failed.", 5000)
         main_window._expect_physics = False
         update_cache_progress(main_window)
+        _crit = QMessageBox.critical
+        QTimer.singleShot(
+            0,
+            lambda _fn=_crit: _fn(
+                main_window, "Vision Loading Error", message
+            ),
+        )
 
     # The STA panel, the sta_snr column, the EI precompute and the physics
     # warm-up all happen in _finalize_dataset_load now, together with the chirp
@@ -1401,7 +1431,8 @@ def on_cluster_selection_changed(main_window: MainWindow):
     else:
         # Group Folder selected (Tree View)
         if main_window.view_stack.currentIndex() == 0:  # Tree View
-            selection = main_window.tree_view.selectionModel().selectedIndexes()
+            sel_model = main_window.tree_view.selectionModel()
+            selection = sel_model.selectedIndexes() if sel_model is not None else []
             if selection:
                 item = tree_item_from_index(
                     main_window.tree_model, selection[0]
@@ -1613,21 +1644,34 @@ def vision_class_ids(main_window):
 def save_results(main_window, output_path):
     """Saves internal data AND the Vision-compatible text file."""
     try:
-        # 1. Save your internal TSV and JSON tree as before
-        final_df = main_window.data_manager.cluster_df[["cluster_id", "KSLabel"]].copy()
+        # 1. Save internal TSV and JSON tree (works in both Kilosort & Vision-native modes)
+        df = main_window.data_manager.cluster_df
+        final_df = df[["cluster_id"]].copy()
+        if "KSLabel" in df.columns:
+            base_labels = df["KSLabel"].tolist()
+        else:
+            base_labels = ["Unclassified"] * len(df)
         # KSLabel follows menu moves only; a drag-and-drop leaves it stale, so
         # trashed cells were saved as "good". The label is the cell's group.
         tree_groups = tree_cluster_groups(main_window)
         final_df["KSLabel"] = [tree_groups.get(int(c), lab) for c, lab
-                               in zip(final_df["cluster_id"], final_df["KSLabel"])]
-        final_df.to_csv(output_path, sep="\t", index=False)
-        tree_save_path = output_path.replace(".tsv", "_tree.json")
-        main_window.data_manager.save_tree_structure(tree_save_path)
+                               in zip(final_df["cluster_id"], base_labels)]
+        out_p = Path(output_path)
+        if out_p.suffix.lower() != ".tsv":
+            out_p = out_p.with_suffix(".tsv")
+        final_df.to_csv(str(out_p), sep="\t", index=False)
+        tree_save_path = str(out_p.with_name(f"{out_p.stem}_tree.json"))
+        try:
+            main_window.data_manager.save_tree_structure(
+                tree_save_path, tree_model=main_window.tree_model
+            )
+        except TypeError:
+            main_window.data_manager.save_tree_structure(tree_save_path)
 
         # 2. Export the Vision-compatible .txt classification. This used to
         # write "id path/" with no All/ root and one space, which does not
         # match Vision's format (PLAN.md Q24).
-        txt_output_path = output_path.replace(".tsv", ".txt")
+        txt_output_path = str(out_p.with_suffix(".txt"))
         with open(txt_output_path, "w") as f:
             f.write("\n".join(vision_classification_lines(main_window)) + "\n")
 
@@ -1640,10 +1684,12 @@ def apply_good_filter(main_window: MainWindow):
     """Filters the tree view to show only 'good' clusters."""
     if main_window.data_manager is None:
         return
+    cdf = main_window.data_manager.cluster_df
+    if cdf is None or "KSLabel" not in cdf.columns:
+        main_window.status_bar.showMessage("No Kilosort 'good' labels in this dataset.", 3000)
+        return
 
-    df = main_window.data_manager.cluster_df[
-        main_window.data_manager.cluster_df["KSLabel"] == "good"
-    ].copy()
+    df = cdf[cdf["KSLabel"] == "good"].copy()
 
     populate_tree_view(main_window, df)
 
@@ -1819,7 +1865,13 @@ def delete_group(main_window, item):
     if parent_item is None:
         parent_item = model.invisibleRootItem()
 
-    parent_name = parent_item.text() if hasattr(parent_item, "text") else "Unclassified"
+    parent_name = (
+        parent_item.text()
+        if parent_item is not model.invisibleRootItem()
+        and hasattr(parent_item, "text")
+        and parent_item.text()
+        else "Unclassified"
+    )
 
     # Track clusters for DataFrame update
     cluster_ids = []
@@ -2274,24 +2326,50 @@ def collect_group_items(main_window, exclude: list = None) -> list:
 
 
 def rename_class(
-    main_window: MainWindow, original_group_name: str, new_group_name: str
+    main_window: MainWindow,
+    original_group_name: str,
+    new_group_name: str,
+    item=None,
 ):
     """Renames a group non-destructively without rebuilding the tree."""
-    df = main_window.data_manager.cluster_df
-    df.loc[df["KSLabel"] == original_group_name, "KSLabel"] = new_group_name
-
-    # Safely find the folder in the tree and update its text in place
     model = main_window.tree_model
-    matches = model.match(
-        model.index(0, 0),
-        Qt.DisplayRole,
-        original_group_name,
-        1,
-        Qt.MatchExactly | Qt.MatchRecursive,
-    )
-    if matches:
-        item = model.itemFromIndex(matches[0])
-        item.setText(new_group_name)
+    target_item = item
+    if target_item is None:
+        matches = model.match(
+            model.index(0, 0),
+            Qt.DisplayRole,
+            original_group_name,
+            1,
+            Qt.MatchExactly | Qt.MatchRecursive,
+        )
+        if matches:
+            target_item = model.itemFromIndex(matches[0])
+
+    if target_item is not None:
+        target_item.setText(new_group_name)
+
+    df = main_window.data_manager.cluster_df
+    if "KSLabel" in df.columns:
+        if target_item is not None:
+            # Update only clusters inside the renamed folder (avoids leaf collisions)
+            child_ids = []
+
+            def _collect(node):
+                for r in range(node.rowCount()):
+                    c = node.child(r)
+                    if c is None:
+                        continue
+                    cid = c.data(Qt.ItemDataRole.UserRole)
+                    if cid is not None:
+                        child_ids.append(cid)
+                    if c.hasChildren():
+                        _collect(c)
+
+            _collect(target_item)
+            if child_ids:
+                df.loc[df["cluster_id"].isin(child_ids), "KSLabel"] = new_group_name
+        else:
+            df.loc[df["KSLabel"] == original_group_name, "KSLabel"] = new_group_name
 
 
 def feature_extraction(main_window: MainWindow, cluster_ids):
@@ -2599,8 +2677,9 @@ def save_classification_to_params(main_window):
         return
     if getattr(main_window, "_params_busy", False):
         return
+    dm = main_window.data_manager
     new = vision_class_ids(main_window)
-    check = main_window.data_manager.vision_sort_check()
+    check = dm.vision_sort_check()
     main_window._params_busy = True
     bar.showMessage(f"Reading {path.name}…")
 
@@ -2609,6 +2688,9 @@ def save_classification_to_params(main_window):
         return table.stamp, pc.diff_classes(table.classes(), new)
 
     def compared(result):
+        if main_window.data_manager is not dm:
+            main_window._params_busy = False
+            return
         stamp, diff = result
         if diff.n_changed == 0:
             main_window._params_busy = False
@@ -2626,6 +2708,8 @@ def save_classification_to_params(main_window):
 
     def saved(report):
         main_window._params_busy = False
+        if main_window.data_manager is not dm:
+            return
         stamps = getattr(main_window, "_params_saved_stamps", None)
         if stamps is None:
             stamps = main_window._params_saved_stamps = {}
@@ -2636,6 +2720,8 @@ def save_classification_to_params(main_window):
 
     def failed(exc):
         main_window._params_busy = False
+        if main_window.data_manager is not dm:
+            return
         _report_params_error(main_window, path, exc)
 
     _run_in_background(main_window, compare, compared, failed)
@@ -2659,12 +2745,14 @@ def load_classification_from_params(main_window):
         "The current tree is replaced. Save it first if you need it.")
     if answer != QMessageBox.StandardButton.Yes:
         return
+    dm = main_window.data_manager
     main_window._params_busy = True
     main_window.status_bar.showMessage(f"Reading {path.name}…")
 
     def loaded(classes):
         main_window._params_busy = False
-        dm = main_window.data_manager
+        if main_window.data_manager is not dm:
+            return
         n = apply_classification(
             main_window,
             {dm.get_cluster_id_for_vision(v): (pc.class_groups(c) or None)
@@ -2674,6 +2762,8 @@ def load_classification_from_params(main_window):
 
     def failed(exc):
         main_window._params_busy = False
+        if main_window.data_manager is not dm:
+            return
         _report_params_error(main_window, path, exc, doing="read")
 
     _run_in_background(main_window, lambda: pc.read_classes(path), loaded, failed)
@@ -2817,6 +2907,8 @@ def load_lisp_stimulus(main_window, path=None):
         maybe_fill_grating_cache(main_window)
 
     def failed(exc):
+        if main_window.data_manager is not dm:
+            return
         main_window.status_bar.clearMessage()
         if isinstance(exc, ls.LispStimulusError):
             QMessageBox.warning(main_window, "Stimulus File", str(exc))

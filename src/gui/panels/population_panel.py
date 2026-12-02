@@ -47,17 +47,30 @@ def invalidate_population_caches():
     _rf_background_cache_order.clear()
 
 
-def population_group_plots_cached(subset_ids):
-    """True when this folder's timecourse and ACG plots are already in RAM.
+def population_group_plots_cached(subset_ids, main_window=None):
+    """True when this folder's timecourse, ACG and FR plots are already in RAM
+    (and, if *main_window* is given, already drawn on the live canvases).
 
-    Cell-to-cell scroll inside a group used to call both draw functions on
-    every selection. Those plots show the group, not the selected cell.
+    Cell-to-cell scroll inside a group used to call all draw functions on
+    every selection. Checking the canvases' drawn key ensures revisiting an
+    earlier cached folder (A -> B -> cell in A) redraws A instead of leaving
+    B's plots on screen.
     """
     if not subset_ids:
         return False
     key = frozenset(subset_ids)
-    return (key in _group_timecourse_cache and key in _group_acg_cache
-            and key in _group_fr_cache)
+    if not (
+        key in _group_timecourse_cache
+        and key in _group_acg_cache
+        and key in _group_fr_cache
+    ):
+        return False
+    if main_window is not None:
+        for attr in ("pop_timecourse_canvas", "pop_acg_canvas", "pop_fr_canvas"):
+            c = getattr(main_window, attr, None)
+            if c is not None and getattr(c, "_drawn_subset_key", None) != key:
+                return False
+    return True
 
 
 def _first_plot_artist(plot_result):
@@ -403,6 +416,11 @@ def draw_population_timecourse_panel(main_window, subset_ids=None):
     y_bottom = y_lo - (0.1 * y_range)
     y_top = y_hi + (0.3 * y_range)  # extra headroom for the "Peak" label
 
+    theme_sig = (
+        QColor(plot_field(colors)).name().lower(),
+        QColor(colors.get("plot_mean", colors["text_primary"])).name().lower(),
+    )
+
     # --- 2. Hot-Swap Rendering ---
     if (
         hasattr(canvas, "_timecourse_state")
@@ -412,23 +430,9 @@ def draw_population_timecourse_panel(main_window, subset_ids=None):
         state = canvas._timecourse_state
         ax = state["ax"]
 
-        # Check if theme changed (background color mismatch)
-        current_facecolor = QColor(plot_field(colors)).name().lower()
-        # ax.get_facecolor() returns RGBA tuple, need to unpack it
-        facecolor_tuple = ax.get_facecolor()
-        stored_facecolor = (
-            QColor.fromRgbF(
-                facecolor_tuple[0],
-                facecolor_tuple[1],
-                facecolor_tuple[2],
-                facecolor_tuple[3],
-            )
-            .name()
-            .lower()
-        )
-
-        if current_facecolor != stored_facecolor:
-            # Force full rebuild on theme change
+        if state.get("theme_sig") != theme_sig:
+            # Force full rebuild on theme change (ax.get_facecolor() was already
+            # mutated by MplCanvas.restyle, so compare our stored theme_sig)
             if hasattr(canvas, "_timecourse_state"):
                 del canvas._timecourse_state
             draw_population_timecourse_panel(main_window, subset_ids)
@@ -527,8 +531,10 @@ def draw_population_timecourse_panel(main_window, subset_ids=None):
             "shadow_lines": shadow_lines,
             "peak_marker": peak_marker,
             "peak_text": peak_text,
+            "theme_sig": theme_sig,
         }
 
+    canvas._drawn_subset_key = frozenset(subset_ids)
     canvas.draw_idle()
     n = arr.shape[0]
     main_window.pop_timecourse_summary.setText(
@@ -630,6 +636,8 @@ def draw_population_rfs_plot(
 
     colors = resolve_theme_colors(main_window.get_current_colors())
     dm = main_window.data_manager
+    if dm is None:
+        return
     vision_params = dm.vision_params
     bridge = getattr(dm, "reference_bridge", None)
     has_borrowed_rfs = bool(bridge and bridge.get_all_rf_ellipses())
@@ -1538,24 +1546,16 @@ def draw_population_acg_panel(main_window, subset_ids=None):
     y_bottom = -0.02 * y_range
     y_top = y_hi + 0.08 * y_range
 
+    theme_sig = (
+        QColor(plot_field(colors)).name().lower(),
+        QColor(colors.get("plot_mean", colors["text_primary"])).name().lower(),
+    )
+
     if hasattr(canvas, "_acg_state") and canvas._acg_state["ax"] in canvas.fig.axes:
         state = canvas._acg_state
         ax = state["ax"]
 
-        current_facecolor = QColor(plot_field(colors)).name().lower()
-        # ax.get_facecolor() returns RGBA tuple, need to unpack it
-        facecolor_tuple = ax.get_facecolor()
-        stored_facecolor = (
-            QColor.fromRgbF(
-                facecolor_tuple[0],
-                facecolor_tuple[1],
-                facecolor_tuple[2],
-                facecolor_tuple[3],
-            )
-            .name()
-            .lower()
-        )
-        if current_facecolor != stored_facecolor:
+        if state.get("theme_sig") != theme_sig:
             if hasattr(canvas, "_acg_state"):
                 del canvas._acg_state
             draw_population_acg_panel(main_window, subset_ids)
@@ -1620,8 +1620,10 @@ def draw_population_acg_panel(main_window, subset_ids=None):
             "ax": ax,
             "mean_line": mean_line,
             "shadow_lines": shadow_lines,
+            "theme_sig": theme_sig,
         }
 
+    canvas._drawn_subset_key = frozenset(subset_ids)
     canvas.draw_idle()
     main_window.pop_acg_summary.setText(f"n={arr.shape[0]}")
 
@@ -1732,23 +1734,16 @@ def draw_population_fr_panel(main_window, subset_ids=None):
     y_bottom = -0.02 * y_range
     y_top = y_hi + 0.08 * y_range
 
+    theme_sig = (
+        QColor(plot_field(colors)).name().lower(),
+        QColor(colors.get("plot_mean", colors["text_primary"])).name().lower(),
+    )
+
     if hasattr(canvas, "_fr_state") and canvas._fr_state["ax"] in canvas.fig.axes:
         state = canvas._fr_state
         ax = state["ax"]
 
-        current_facecolor = QColor(plot_field(colors)).name().lower()
-        facecolor_tuple = ax.get_facecolor()
-        stored_facecolor = (
-            QColor.fromRgbF(
-                facecolor_tuple[0],
-                facecolor_tuple[1],
-                facecolor_tuple[2],
-                facecolor_tuple[3],
-            )
-            .name()
-            .lower()
-        )
-        if current_facecolor != stored_facecolor:
+        if state.get("theme_sig") != theme_sig:
             if hasattr(canvas, "_fr_state"):
                 del canvas._fr_state
             draw_population_fr_panel(main_window, subset_ids)
@@ -1796,8 +1791,10 @@ def draw_population_fr_panel(main_window, subset_ids=None):
             "ax": ax,
             "mean_line": mean_line,
             "shadow_lines": shadow_lines,
+            "theme_sig": theme_sig,
         }
 
+    canvas._drawn_subset_key = frozenset(subset_ids)
     canvas.draw_idle()
     if hasattr(main_window, "pop_fr_summary"):
         main_window.pop_fr_summary.setText(f"n={arr.shape[0]}")

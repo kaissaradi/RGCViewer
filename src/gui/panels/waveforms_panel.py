@@ -1078,17 +1078,27 @@ class WaveformPanel(QWidget):
         features = dm.get_lightweight_features(cluster_id)
 
         if not features or "median_ei" not in features:
-            self._wave_title.setText("")
-            if getattr(dm, "dat_path", None) is None:
-                # This used to say "waiting for cache…" forever.
-                self._cluster_header.setText(
-                    f"Cluster {cluster_id} — no raw recording is loaded. "
-                    "File ▸ Load Raw Data File shows its spikes and their PCA.")
-                self._isolation_label.setText("PCA: needs the raw recording")
+            # Vision-only / no-raw fallback: render the Vision EI dominant channel
+            # waveform instead of leaving the tab completely blank.
+            ei_arr = None
+            if getattr(dm, "vision_eis", None) is not None:
+                vid = dm.get_vision_id_for_cluster(cluster_id)
+                if vid in dm.vision_eis:
+                    entry = dm.vision_eis[vid]
+                    ei_arr = getattr(entry, "ei", None)
+            if isinstance(ei_arr, np.ndarray) and ei_arr.ndim == 2 and ei_arr.size > 0:
+                features = {"median_ei": ei_arr, "raw_snippets": None, "_from_vision_ei": True}
             else:
-                self._cluster_header.setText(
-                    f"Cluster {cluster_id} — reading its spikes from the raw file…")
-            return
+                self._wave_title.setText("")
+                if getattr(dm, "dat_path", None) is None:
+                    self._cluster_header.setText(
+                        f"Cluster {cluster_id} — no raw recording is loaded. "
+                        "File ▸ Load Raw Data File shows its spikes and their PCA.")
+                    self._isolation_label.setText("PCA: needs the raw recording")
+                else:
+                    self._cluster_header.setText(
+                        f"Cluster {cluster_id} — reading its spikes from the raw file…")
+                return
 
         median_ei = features["median_ei"]  # (n_ch, n_time)
         raw_snippets = features.get("raw_snippets")  # (n_ch, n_time, n_spikes) or None
@@ -1186,23 +1196,18 @@ class WaveformPanel(QWidget):
         amp_uv = float(np.ptp(median_trace))
         self._set_stat("amp_uv", amp_uv, "amp_uv")
 
-        # SNR: median peak-to-trough amplitude / MAD of per-spike amplitudes.
-        # This is the most meaningful single-number quality metric for a
-        # sorted unit: how many 'noise widths' tall is the average spike?
-        # Uses Kilosort spike_amplitudes (already stored per-spike).
-        # Falls back to median / std if amplitudes unavailable.
+        # Voltage SNR: median waveform peak-to-trough amplitude divided by
+        # pre-spike baseline noise SD (robust MAD of pre-spike samples).
+        # Previous formula (med_amp / MAD_amp = 1/amp_CV) penalized bursting or
+        # adapting high-SNR cells and rewarded flat noise.
         try:
-            amps = dm.get_cluster_spike_amplitudes(cluster_id)
-            if amps is not None and len(amps) > 4:
-                amps_f = np.abs(amps.astype(np.float32))
-                med_amp = float(np.median(amps_f))
-                mad_amp = float(np.median(np.abs(amps_f - med_amp))) * 1.4826
-                snr = med_amp / mad_amp if mad_amp > 1e-9 else 0.0
-            else:
-                # Fallback: P2P of median / std of pre-spike region
-                amp_uv_val = float(np.ptp(median_trace))
-                noise_std = float(np.std(median_trace[:_PRE_SAMPLES]))
-                snr = amp_uv_val / noise_std if noise_std > 1e-9 else 0.0
+            amp_uv_val = float(np.ptp(median_trace))
+            pre_len = min(_PRE_SAMPLES, max(4, len(median_trace) // 4))
+            baseline = np.asarray(median_trace[:pre_len], dtype=float)
+            med_bl = float(np.median(baseline))
+            mad_bl = float(np.median(np.abs(baseline - med_bl))) * 1.4826
+            noise_std = mad_bl if mad_bl > 1e-9 else float(np.std(baseline))
+            snr = amp_uv_val / noise_std if noise_std > 1e-9 else 0.0
         except Exception:
             snr = 0.0
         self._set_stat("snr", snr, "snr")
@@ -1272,7 +1277,6 @@ class WaveformPanel(QWidget):
         )
         self._pool.start(worker)
 
-    @Slot(int, object)
     def _generation(self):
         return getattr(getattr(self.main_window, "data_manager", None), "generation", None)
 
@@ -1283,6 +1287,7 @@ class WaveformPanel(QWidget):
         return isinstance(payload, dict) and payload.get("_generation", self._generation()) \
             != self._generation()
 
+    @Slot(int, object)
     def _on_cloud_ready(self, cluster_id: int, payload: dict):
         if self._is_stale(cluster_id, payload):
             return  # stale — user moved on, or the run changed

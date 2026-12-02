@@ -4,12 +4,11 @@ import itertools
 import threading
 import time
 import warnings
-from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pandas as pd
 from pathlib import Path
 from qtpy.QtCore import QObject, Qt, Signal
-from qtpy.QtGui import QStandardItem
 from . import analysis_core
 from . import rf_geometry
 from . import cache_persistence
@@ -23,7 +22,6 @@ from .constants import (
     CHIRP_MIN_REPEATS_FOR_QI,
     CHIRP_QI_BIN_MS,
     CHIRP_MIN_SPIKES_PER_TRIAL,
-    STA_SNR_GOOD,
 )
 import pickle
 import os
@@ -214,21 +212,37 @@ def _crc32_bytes(arr):
     return memoryview(a).cast("B")
 
 
-def get_channel_template_mappings(templates: np.ndarray) -> dict:
+def get_channel_template_mappings(templates: np.ndarray, templates_ind=None) -> dict:
     channel_to_templates = {}
     template_to_channels = {}
 
     n_templates = templates.shape[0]
-    n_channels = templates.shape[2]
+    n_local_ch = templates.shape[2]
 
-    # Amplitude of [clusters, channels]
+    # Amplitude of [clusters, local_channels]
     amplitudes = templates.max(axis=1) - templates.min(axis=1)
     # Non-zero amplitudes
-    cls, chs = np.where(amplitudes > 0)
+    cls, local_chs = np.where(amplitudes > 0)
+    if (
+        templates_ind is not None
+        and templates_ind.ndim == 2
+        and templates_ind.shape[0] == n_templates
+        and templates_ind.shape[1] == n_local_ch
+    ):
+        # Sparse Kilosort templates: map local channel slot -> global electrode ID
+        global_chs = templates_ind[cls, local_chs].astype(int)
+        valid = global_chs >= 0
+        cls = cls[valid]
+        global_chs = global_chs[valid]
+        n_channels = int(templates_ind.max()) + 1 if templates_ind.size else 0
+    else:
+        global_chs = local_chs
+        n_channels = n_local_ch
+
     for ch in range(n_channels):
-        channel_to_templates[ch] = cls[chs == ch]
+        channel_to_templates[ch] = cls[global_chs == ch]
     for cid in range(n_templates):
-        template_to_channels[cid] = chs[cls == cid]
+        template_to_channels[cid] = global_chs[cls == cid]
 
     d_out = {
         "channel_to_templates": channel_to_templates,
@@ -240,105 +254,51 @@ def get_channel_template_mappings(templates: np.ndarray) -> dict:
 def ei_corr(
     ref_ei_dict, test_ei_dict, method: str = "full", n_removed_channels: int = 1
 ) -> np.ndarray:
-    # Courtesy of @DRezeanu
     # Basic validation: handle None or empty inputs gracefully
     if not ref_ei_dict or not test_ei_dict:
         return np.array([])
 
-    # Pull reference eis, filtering out invalid entries
-    ref_ids = list(ref_ei_dict.keys())
-    ref_eis = []
-    for cell in ref_ids:
-        entry = ref_ei_dict.get(cell)
-        if entry is None:
-            continue
-        ei_arr = getattr(entry, "ei", None)
-        if isinstance(ei_arr, np.ndarray) and ei_arr.size > 0:
-            ref_eis.append(ei_arr)
+    if not any(m in method for m in ("full", "space", "power")):
+        raise ValueError("Method property must be 'full', 'space', or 'power'.")
 
-    if n_removed_channels > 0:
-        max_ref_vals = [np.array(np.max(ei, axis=1)) for ei in ref_eis]
-        ref_to_remove = [np.argsort(val)[-n_removed_channels:] for val in max_ref_vals]
-        ref_eis = [
-            np.delete(ei, ref_to_remove[idx], axis=0) for idx, ei in enumerate(ref_eis)
-        ]
+    def _prepare_vectors(ei_dict):
+        vecs = []
+        for cell in ei_dict.keys():
+            entry = ei_dict.get(cell)
+            if entry is None:
+                continue
+            ei_arr = getattr(entry, "ei", None)
+            if not isinstance(ei_arr, np.ndarray) or ei_arr.size == 0:
+                continue
+            # Copy so caller EI arrays are never mutated in-place
+            ei = np.array(ei_arr, dtype=np.float64, copy=True)
 
-    # Set any EI value where the ei is less than 1.5* its standard deviation to 0
-    # Added check for std to avoid division by zero (when std is 0)
-    for idx, ei in enumerate(ref_eis):
-        ei_std = ei.std()
-        if ei_std > 0:
-            ref_eis[idx][abs(ei) < (ei_std * 1.5)] = 0
-        else:
-            # If std is 0, all values are the same, set all to 0
-            ref_eis[idx][:] = 0
+            # Mask out top-N channels WITHOUT deleting rows, preserving
+            # electrode index alignment across every cell in the matrix.
+            if n_removed_channels > 0 and ei.shape[0] > n_removed_channels:
+                amp_per_ch = np.max(np.abs(ei), axis=1)
+                remove_idx = np.argsort(amp_per_ch)[-n_removed_channels:]
+                ei[remove_idx, :] = 0.0
 
-    # For 'full' method: flatten each 512 x 201 ei array into a vector
-    # and stack flattened eis into a numpy array
-    if "full" in method:
-        ref_eis_flat = [ei.flatten() for ei in ref_eis]
-        ref_eis = np.array(ref_eis_flat)
-    # For 'time' method, take max of absolute value over time and
-    # stack the resulting 512 x 1 vectors into a numpy array
-    elif "space" in method:
-        ref_eis_mean = [np.max(np.abs(ei), axis=1) for ei in ref_eis]
-        ref_eis = np.array(ref_eis_mean)
-    # For 'power' method, square each 512 x 201 ei array, take the mean over time,
-    # and stack the resulting 512 x 1 vectors into a numpy array
-    elif "power" in method:
-        ref_eis_mean = [np.mean(ei**2, axis=1) for ei in ref_eis]
-        ref_eis = np.array(ref_eis_mean)
-    else:
-        raise NameError("Method poperty must be 'full', 'time', or 'power'.")
+            # Noise floor: zero entries below 1.5 * std
+            ei_std = ei.std()
+            if ei_std > 0:
+                ei[np.abs(ei) < (ei_std * 1.5)] = 0.0
+            else:
+                ei[:] = 0.0
 
-    # Pull test eis, filtering out invalid entries
-    test_ids = list(test_ei_dict.keys())
-    test_eis = []
-    for cell in test_ids:
-        entry = test_ei_dict.get(cell)
-        if entry is None:
-            continue
-        ei_arr = getattr(entry, "ei", None)
-        if isinstance(ei_arr, np.ndarray) and ei_arr.size > 0:
-            test_eis.append(ei_arr)
+            if "full" in method:
+                vecs.append(ei.flatten())
+            elif "space" in method:
+                vecs.append(np.max(np.abs(ei), axis=1))
+            elif "power" in method:
+                vecs.append(np.mean(ei**2, axis=1))
+        if not vecs:
+            return np.array([])
+        return np.array(vecs, dtype=np.float64)
 
-    if n_removed_channels > 0:
-        max_test_vals = [np.array(np.max(ei, axis=1)) for ei in test_eis]
-        test_to_remove = [
-            np.argsort(val)[-n_removed_channels:] for val in max_test_vals
-        ]
-        test_eis = [
-            np.delete(ei, test_to_remove[idx], axis=0)
-            for idx, ei in enumerate(test_eis)
-        ]
-
-    # Set the EI value where the EI is less than 1.5* its standard deviation
-    # to 0
-    for idx, ei in enumerate(test_eis):
-        ei_std = ei.std()
-        if ei_std > 0:
-            test_eis[idx][abs(ei) < (ei_std * 1.5)] = 0
-        else:
-            # If std is 0, all values are the same, set all to 0
-            test_eis[idx][:] = 0
-
-    # For 'full' method: flatten each 512 x 201 ei array into a vector
-    # and stack flattened eis into a numpy array
-    if "full" in method:
-        test_eis_flat = [ei.flatten() for ei in test_eis]
-        test_eis = np.array(test_eis_flat)
-    # For 'time' method, take max of absolute value over time and
-    # stack the resulting 512 x 1 vectors into a numpy array
-    elif "space" in method:
-        test_eis_mean = [np.max(np.abs(ei), axis=1) for ei in test_eis]
-        test_eis = np.array(test_eis_mean)
-    # For 'power' method, square each 512 x 201 ei array, take the mean over time,
-    # and stack the resulting 512 x 1 vectors into a numpy array
-    elif "power" in method:
-        test_eis_mean = [np.mean(ei**2, axis=1) for ei in test_eis]
-        test_eis = np.array(test_eis_mean)
-    else:
-        raise NameError("Method poperty must be 'full', 'space', or 'power'.")
+    ref_eis = _prepare_vectors(ref_ei_dict)
+    test_eis = _prepare_vectors(test_ei_dict)
 
     # If after filtering we have no valid EIs, return empty array
     if len(ref_eis) == 0 or len(test_eis) == 0:
@@ -1006,7 +966,9 @@ class DataManager(QObject):
             # --- optional: channel-template mappings ----------------------------
             try:
                 if self.templates is not None:
-                    d_mappings = get_channel_template_mappings(self.templates)
+                    d_mappings = get_channel_template_mappings(
+                        self.templates, getattr(self, "templates_ind", None)
+                    )
                     self.channel_to_templates = d_mappings.get(
                         "channel_to_templates", {}
                     )
@@ -1408,6 +1370,10 @@ class DataManager(QObject):
         self.cluster_id_to_idx = {
             int(cid): i for i, cid in enumerate(self.cluster_df["cluster_id"].values)
         }
+        # Build O(1) spike-index lookup (Invariant 2) and validate cached rate
+        self._build_cluster_spike_index()
+        if hasattr(self, "_check_std_cache_rate"):
+            self._check_std_cache_rate()
 
         # Map the seed electrode to 0-indexed channel positions
         if self.channel_positions is not None:
@@ -2171,6 +2137,21 @@ class DataManager(QObject):
 
         logger.debug("build_cluster_dataframe complete")
 
+    def _build_cluster_spike_index(self):
+        """Build O(1) cluster -> spike-index lookup from ``spike_clusters``."""
+        if self.spike_clusters is None or len(self.spike_clusters) == 0:
+            self._spk_unique_cls = np.array([], dtype=int)
+            self._spk_unique_counts = np.array([], dtype=int)
+            self.cluster_spike_indices = {}
+            return
+        order, unique_cls, split_idxs, counts = _group_spike_clusters(self.spike_clusters)
+        self._spk_unique_cls = unique_cls
+        self._spk_unique_counts = counts
+        grouped_indices = np.split(order, split_idxs[1:])
+        self.cluster_spike_indices = {
+            int(cid): idxs for cid, idxs in zip(unique_cls, grouped_indices)
+        }
+
     def get_cluster_spike_indices(self, cluster_id):
         """Return the indices into the master spike arrays for spikes of a cluster in O(1) time."""
         if not hasattr(self, "cluster_spike_indices"):
@@ -2294,9 +2275,15 @@ class DataManager(QObject):
         # be deleted by the load-time pruner in build_cluster_dataframe, which
         # is what used to make the persisted cache worthless every session.
         with self._feature_lock:
-            feature_snapshot = cache_persistence.filter_computed_entries(
+            filtered = cache_persistence.filter_computed_entries(
                 getattr(self, "feature_cache", {})
             )
+            # Shallow-copy each inner dict so concurrent ACG updates cannot
+            # raise RuntimeError: dictionary changed size during pickle.dump
+            feature_snapshot = {
+                k: (dict(v) if isinstance(v, dict) else v)
+                for k, v in filtered.items()
+            }
 
         with self._grating_cache_lock:
             grating_snapshot = {
@@ -2317,7 +2304,10 @@ class DataManager(QObject):
 
         def _save():
             try:
-                self._save_pickle_with_fallback(snapshot, save_path)
+                # Never overwrite a warm standard_plot_cache.pkl with an empty dict
+                has_std_entries = any(k != SAMPLE_RATE_KEY for k in snapshot)
+                if has_std_entries or not os.path.exists(save_path):
+                    self._save_pickle_with_fallback(snapshot, save_path)
 
                 # Never overwrite a good cache with an empty one. A KS-only or
                 # aborted session has nothing computed to persist; writing that
@@ -2460,34 +2450,34 @@ class DataManager(QObject):
 
         feat_pkl = self.kilosort_dir / "feature_cache.pkl"
         with self._feature_lock:
-            if feat_pkl.exists() and not self.feature_cache:
-                try:
-                    with open(feat_pkl, "rb") as f:
-                        payload = pickle.load(f)
-                    # Legacy (unversioned) and stale-version files are dropped:
-                    # they predate the _computed filter and are full of the
-                    # partial rows the pruner would delete anyway.
-                    self.feature_cache = cache_persistence.load_versioned_entries(
-                        payload
-                    )
-                    if self._optional_attr("_std_cache_rate_changed", False):
-                        # _feature_lock is held here (and is not re-entrant).
-                        for row in self.feature_cache.values():
-                            if isinstance(row, dict):
-                                row.pop("acg", None)
-                    self._physics_done_count = sum(
-                        1 for v in self.feature_cache.values() if v.get("_computed")
-                    )
-                    logger.debug(
-                        "Restored feature_cache (%d entries, %d computed) from disk",
-                        len(self.feature_cache),
-                        self._physics_done_count,
-                    )
-                except Exception:
-                    logger.warning("Could not load feature_cache.pkl", exc_info=True)
-                    self.feature_cache = {}
-                    self._physics_done_count = 0
-            else:
+            need_feat_load = not self.feature_cache
+        if need_feat_load and feat_pkl.exists():
+            # Perform disk/CIFS pickle.load() OUTSIDE _feature_lock (bugfixes.md AC4)
+            loaded_feat = None
+            try:
+                with open(feat_pkl, "rb") as f:
+                    payload = pickle.load(f)
+                loaded_feat = cache_persistence.load_versioned_entries(payload)
+                if self._optional_attr("_std_cache_rate_changed", False):
+                    for row in loaded_feat.values():
+                        if isinstance(row, dict):
+                            row.pop("acg", None)
+            except Exception:
+                logger.warning("Could not load feature_cache.pkl", exc_info=True)
+                loaded_feat = {}
+            with self._feature_lock:
+                if not self.feature_cache:
+                    self.feature_cache = loaded_feat
+                self._physics_done_count = sum(
+                    1 for v in self.feature_cache.values() if v.get("_computed")
+                )
+                logger.debug(
+                    "Restored feature_cache (%d entries, %d computed) from disk",
+                    len(self.feature_cache),
+                    self._physics_done_count,
+                )
+        else:
+            with self._feature_lock:
                 self._physics_done_count = sum(
                     1 for v in self.feature_cache.values() if v.get("_computed")
                 )
@@ -2734,7 +2724,15 @@ class DataManager(QObject):
         if fresh:
             if cached.get("acg") is None:
                 self._backfill_acg(cluster_id)
-            return cached
+                if allow_std_compute and self._optional_attr("spike_times") is not None:
+                    with self._feature_lock:
+                        still_missing = self.feature_cache.get(cluster_id, {}).get("acg") is None
+                    if still_missing:
+                        std_data = self.get_standard_plot_data(cluster_id)
+                        if std_data and std_data.get("acg_norm") is not None:
+                            self._write_acg_into_feature_cache(cluster_id, std_data["acg_norm"])
+            with self._feature_lock:
+                return self.feature_cache.get(cluster_id, cached)
 
         # 2. Per-cell in-flight lock to prevent redundant computation
         with self._physics_cell_locks_lock:
@@ -3129,60 +3127,61 @@ class DataManager(QObject):
         # never stalls the entire 1600-cell warm-up queue indefinitely.
         _CELL_TIMEOUT_S = 15
 
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        from concurrent.futures import FIRST_COMPLETED, wait as cf_wait
+
+        executor = ThreadPoolExecutor(max_workers=max_workers)
+        try:
             futures = {
-                executor.submit(
-                    self.get_cell_physics, cid, False
-                ): cid
+                executor.submit(self.get_cell_physics, cid, False): cid
                 for cid in missing
             }
-            for future in as_completed(futures):
+            pending = set(futures.keys())
+            while pending:
                 if stop_event is not None and stop_event.is_set():
-                    for leftover in futures:
+                    for leftover in pending:
                         leftover.cancel()
                     return
-                cid = futures[future]
-                try:
-                    future.result(timeout=_CELL_TIMEOUT_S)
-                except TimeoutError:
-                    future.cancel()
-                    logger.warning(
-                        "ensure_physics_cache: timed out after %ds for cluster %d; "
-                        "using a session-only placeholder so the UMAP gate can pass.",
-                        _CELL_TIMEOUT_S,
-                        cid,
-                    )
-                    # Write a minimal _computed entry so valid_cached count advances
-                    # and the UMAP "Please wait" gate doesn't block forever.
-                    #
-                    # _timed_out keeps that concession inside this session.
-                    # cache_persistence.filter_computed_entries drops the row on
-                    # save and _physics_entry_is_fresh refuses it as a hit, so the
-                    # zeros below never reach feature_cache.pkl and the cell is
-                    # recomputed rather than remembered as a flat, featureless
-                    # unit. Without the flag a single slow read — the sort of
-                    # thing a busy network mount produces on its own — silently
-                    # became a permanent wrong answer for that cell.
-                    with self._feature_lock:
-                        if not self.feature_cache.get(cid, {}).get("_computed"):
-                            self.feature_cache[cid] = {
-                                "_computed": True,
-                                "_timed_out": True,
-                                "acg": None,
-                                "timecourse": None,
-                                "rf_area": 0.0,
-                                "ellipticity": 0.0,
-                                "time_to_peak": 0,
-                            }
-                            self._physics_done_count = (
-                                getattr(self, "_physics_done_count", 0) + 1
-                            )
-                except Exception:
-                    logger.warning(
-                        "ensure_physics_cache: failed for cluster %d",
-                        cid,
-                        exc_info=True,
-                    )
+                done, pending = cf_wait(
+                    pending, timeout=_CELL_TIMEOUT_S, return_when=FIRST_COMPLETED
+                )
+                if not done:
+                    # Genuine timeout: no cell finished within _CELL_TIMEOUT_S
+                    for fut in list(pending):
+                        cid = futures[fut]
+                        fut.cancel()
+                        logger.warning(
+                            "ensure_physics_cache: timed out after %ds for cluster %d; "
+                            "using a session-only placeholder so the UMAP gate can pass.",
+                            _CELL_TIMEOUT_S,
+                            cid,
+                        )
+                        with self._feature_lock:
+                            if not self.feature_cache.get(cid, {}).get("_computed"):
+                                self.feature_cache[cid] = {
+                                    "_computed": True,
+                                    "_timed_out": True,
+                                    "acg": None,
+                                    "timecourse": None,
+                                    "rf_area": 0.0,
+                                    "ellipticity": 0.0,
+                                    "time_to_peak": 0,
+                                }
+                                self._physics_done_count = (
+                                    getattr(self, "_physics_done_count", 0) + 1
+                                )
+                    break
+                for future in done:
+                    cid = futures[future]
+                    try:
+                        future.result()
+                    except Exception:
+                        logger.warning(
+                            "ensure_physics_cache: failed for cluster %d",
+                            cid,
+                            exc_info=True,
+                        )
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     def get_raw_feature_blocks(self, cluster_ids, filter_config):
         """
@@ -3671,9 +3670,10 @@ class DataManager(QObject):
             # and do one small ms conversion on 10k elements instead.
             # Seeded on cluster_id → deterministic; same ACG every run, no cache surprises.
             t_raw = spikes  # already int64, already sorted (Kilosort guarantee)
-            if len(t_raw) > 10_000:
+            n_orig = len(t_raw)
+            if n_orig > 10_000:
                 rng = np.random.default_rng(seed=int(cluster_id))
-                idx = np.sort(rng.choice(len(t_raw), size=10_000, replace=False))
+                idx = np.sort(rng.choice(n_orig, size=10_000, replace=False))
                 t_raw = t_raw[idx]
             t = (t_raw / sr * 1000.0).astype(np.int64)
 
@@ -3695,7 +3695,11 @@ class DataManager(QObject):
 
             time_lags = np.arange(-MAX_LAG, MAX_LAG + 1, dtype=float)
             n_spikes_f = float(len(t))
-            acg_norm = acg / n_spikes_f if n_spikes_f > 0 else acg
+            # Subsampling fraction p = n_sub / n_orig scales pair counts by p^2
+            # while dividing by n_sub divides by p; rescale by (n_orig / n_sub)
+            # so high-rate cells share the same conditional rate scale.
+            subsample_scale = (float(n_orig) / n_spikes_f) if n_spikes_f > 0 else 1.0
+            acg_norm = (acg / n_spikes_f) * subsample_scale if n_spikes_f > 0 else acg
 
             data["acg_time_lags"] = time_lags
             data["acg_norm"] = acg_norm
@@ -4399,7 +4403,7 @@ class DataManager(QObject):
         self.isi_cache[cache_key] = isi_value
         return isi_value
 
-    def save_tree_structure(self, file_path):
+    def save_tree_structure(self, file_path, tree_model=None):
         """
         Save the current tree structure to a JSON file.
         """
@@ -4425,7 +4429,13 @@ class DataManager(QObject):
             return item_data
 
         tree_data = []
-        root_model = self.main_window.tree_model  # Access the main window's tree model
+        root_model = (
+            tree_model
+            if tree_model is not None
+            else (self.main_window.tree_model if self.main_window is not None else None)
+        )
+        if root_model is None:
+            raise RuntimeError("No tree model available to serialize.")
 
         for i in range(root_model.rowCount()):
             item = root_model.item(i)

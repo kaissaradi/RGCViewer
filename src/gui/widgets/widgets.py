@@ -379,12 +379,16 @@ class HighlightStatusPandasModel(PandasModel):
                 # this column at all", which is the question that actually
                 # bites: the QI's floor is 1/n_trials, so a low-repeat run
                 # produces respectable-looking values that predict nothing.
-                if role == Qt.ForegroundRole and value is not None:
-                    return QColor(self.STATUS_COLORS.get("Good", "#6EE7B7"))
+                if role == Qt.ForegroundRole:
+                    raw_val = self._dataframe.iloc[index.row(), index.column()]
+                    if pd.notna(raw_val):
+                        return QColor(self.STATUS_COLORS.get("Good", "#6EE7B7"))
                 if role == Qt.ToolTipRole:
-                    return (f"Chirp QI from {self._chirp_n_repeats} repeats per run "
-                            f"(>= {self._chirp_min_repeats} needed).\n"
-                            f"Right-click for the per-light-level breakdown.")
+                    if self._chirp_n_repeats is not None and self._chirp_min_repeats is not None:
+                        return (f"Chirp QI from {self._chirp_n_repeats} repeats per run "
+                                f"(>= {self._chirp_min_repeats} needed).\n"
+                                f"Right-click for the per-light-level breakdown.")
+                    return "Chirp QI. Right-click for the per-light-level breakdown."
 
             if col_name == "chirp_qi" and not self._chirp_qi_trustworthy:
                 if role == Qt.ForegroundRole:
@@ -697,7 +701,7 @@ class ClusterTreeDelegate(QStyledItemDelegate):
         y = row_rect.center().y() - self.TOGGLE_SIZE // 2
         return QRect(x, y, self.TOGGLE_SIZE, self.TOGGLE_SIZE)
 
-    def _draw_guides(self, painter: QPainter, index: QModelIndex, row_rect: QRect):
+    def _draw_guides(self, painter: QPainter, index: QModelIndex, row_rect: QRect, item_left: int = None):
         depth = self._depth(index)
         if depth == 0:
             return
@@ -708,19 +712,20 @@ class ClusterTreeDelegate(QStyledItemDelegate):
         painter.setPen(QPen(line, 1))
 
         for level in range(depth):
-            anc = self._ancestor_at_level(index, level)
+            anc = index if level == depth - 1 else self._ancestor_at_level(index, level)
             parent = anc.parent()
             last_child = anc.row() == model.rowCount(parent) - 1
             x = level * indent + indent // 2
-            if last_child:
+            if level == depth - 1 and last_child:
                 painter.drawLine(x, row_rect.top(), x, row_rect.center().y())
-            else:
+            elif not last_child:
                 painter.drawLine(x, row_rect.top(), x, row_rect.bottom())
 
         parent_level = depth - 1
         x = parent_level * indent + indent // 2
+        tick_end = item_left if (item_left is not None and item_left > x) else (x + indent // 2)
         painter.drawLine(
-            x, row_rect.center().y(), row_rect.left(), row_rect.center().y()
+            x, row_rect.center().y(), tick_end, row_rect.center().y()
         )
 
     def _draw_toggle(self, painter: QPainter, rect: QRect, expanded: bool):
@@ -742,6 +747,7 @@ class ClusterTreeDelegate(QStyledItemDelegate):
         # option.rect is already the cell being painted. visualRect() during
         # paint forces a layout update and Qt logs "Recursive repaint detected"
         # then QPainter::begin on a null engine.
+        item_left = option.rect.left()
         row_rect = QRect(option.rect)
         if row_rect.left() > 0:
             row_rect.setLeft(0)
@@ -749,7 +755,7 @@ class ClusterTreeDelegate(QStyledItemDelegate):
             painter.save()
             painter.setClipRect(row_rect)
             painter.setRenderHint(QPainter.Antialiasing)
-            self._draw_guides(painter, index, row_rect)
+            self._draw_guides(painter, index, row_rect, item_left=item_left)
             toggle = self._toggle_rect(index, row_rect)
             if toggle is not None:
                 self._draw_toggle(painter, toggle, tree.isExpanded(index))
@@ -781,9 +787,11 @@ class ClusterTreeDelegate(QStyledItemDelegate):
                 row_rect = QRect(0, pos.y() - 14, 300, 28)
             toggle = self._toggle_rect(index, row_rect)
             if toggle is not None:
-                pos = event.pos()
-                if hasattr(event, "position"):
-                    pos = event.position().toPoint()
+                pos = (
+                    event.position().toPoint()
+                    if hasattr(event, "position")
+                    else event.pos()
+                )
                 hit = toggle.adjusted(-2, -2, 2, 2)
                 if hit.contains(pos):
                     self._tree.setExpanded(index, not self._tree.isExpanded(index))

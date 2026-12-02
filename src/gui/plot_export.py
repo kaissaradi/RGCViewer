@@ -427,19 +427,21 @@ def figure_sta(dm, cluster_id, group_name):
     sta_data, stafit = payload
 
     r, g, b = sta_data.red, sta_data.green, sta_data.blue
-    # Same frame the STA panel parks its slider on: the one carrying the most
-    # signal across all three channels.
-    energies = np.max(np.abs(np.stack([r, g, b])), axis=(0, 1, 2))
+    # Same frame and symmetric ±absmax normalization as STAPanel.stimulus_frame
+    # so zero-mean gray background never shifts to black/white on ON/OFF cells.
+    cube = np.stack([r, g, b])
+    energies = np.nanmax(np.abs(cube), axis=(0, 1, 2))
+    energies = np.nan_to_num(energies, nan=0.0)
     frame_idx = int(np.argmax(energies))
+    absmax = float(np.max(energies)) if energies.size else 0.0
 
-    frame = np.stack(
+    raw_frame = np.stack(
         [r[:, :, frame_idx], g[:, :, frame_idx], b[:, :, frame_idx]], axis=-1
     ).astype(np.float32)
-    mn, mx = float(frame.min()), float(frame.max())
-    if mx > mn:
-        frame = (frame - mn) / (mx - mn)
+    if absmax > 0 and np.isfinite(absmax):
+        frame = np.clip(0.5 + 0.5 * (raw_frame / absmax), 0.0, 1.0)
     else:
-        frame = np.zeros_like(frame)
+        frame = np.full_like(raw_frame, 0.5)
 
     fig = _new_figure(3.6, 3.4)
     ax = fig.add_subplot(111)

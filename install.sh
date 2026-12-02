@@ -22,7 +22,7 @@ find_python() {
             local major minor
             major=${ver%%.*}
             minor=${ver#*.}
-            if [ "$major" -ge 3 ] && [ "$minor" -ge 10 ]; then
+            if [ "$major" -gt 3 ] || { [ "$major" -eq 3 ] && [ "$minor" -ge 10 ]; }; then
                 echo "$cmd"
                 return
             fi
@@ -95,6 +95,22 @@ venv_is_usable() {
         "$venv/bin/python" -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" 2>/dev/null
 }
 
+# Clone into $dir even if runtime files (e.g. logs/ or type_library.npz)
+# already exist inside ~/.encore from an earlier run.
+clone_checkout() {
+    local dir="$1" branch="$2"
+    if [ -d "$dir" ] && [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then
+        git -C "$dir" init -q
+        git -C "$dir" remote add origin "$REPO"
+        git -C "$dir" fetch --quiet origin "$branch" ||
+            fail "git fetch failed for '$branch' from $REPO."
+        git -C "$dir" checkout -q -b "$branch" --track "origin/$branch" ||
+            fail "Could not check out '$branch' into existing directory $dir."
+    else
+        git clone --branch "$branch" "$REPO" "$dir"
+    fi
+}
+
 main() {
 PYTHON=$(find_python) || fail "Python >= $MIN_PYTHON is required but not found. Install it first."
 info "Using $($PYTHON --version) at $(command -v "$PYTHON")"
@@ -107,7 +123,7 @@ if [ -d "$INSTALL_DIR/.git" ]; then
     update_checkout "$INSTALL_DIR" "$BRANCH"
 else
     info "Cloning Encore into $INSTALL_DIR (channel: $BRANCH)"
-    git clone --branch "$BRANCH" "$REPO" "$INSTALL_DIR"
+    clone_checkout "$INSTALL_DIR" "$BRANCH"
 fi
 
 # --- virtual environment ---------------------------------------------------
@@ -122,22 +138,22 @@ if [ ! -d "$VENV" ]; then
 fi
 
 info "Installing dependencies (this may take a few minutes on first run)"
-"$VENV/bin/pip" install --upgrade pip
-"$VENV/bin/pip" install -e "$INSTALL_DIR"
+"$VENV/bin/python" -m pip install --upgrade pip
+"$VENV/bin/python" -m pip install -e "$INSTALL_DIR"
 
 # --- create launcher shim --------------------------------------------------
 mkdir -p "$BIN_DIR"
 SHIM="$BIN_DIR/encore"
 
-cat > "$SHIM" << 'LAUNCHER'
+cat > "$SHIM" << LAUNCHER
 #!/usr/bin/env bash
-INSTALL_DIR="${ENCORE_HOME:-$HOME/.encore}"
-exec "$INSTALL_DIR/.venv/bin/encore" "$@"
+INSTALL_DIR="\${ENCORE_HOME:-$INSTALL_DIR}"
+exec "\$INSTALL_DIR/.venv/bin/encore" "\$@"
 LAUNCHER
 chmod +x "$SHIM"
 
 # --- PATH advice -----------------------------------------------------------
-if ! echo "$PATH" | tr ':' '\n' | grep -qx "$BIN_DIR"; then
+if ! echo "$PATH" | tr ':' '\n' | grep -Fqx "$BIN_DIR"; then
     warn "$BIN_DIR is not in your PATH."
     echo ""
     echo "  Add it by appending one of these to your shell config:"

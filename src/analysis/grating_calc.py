@@ -251,7 +251,7 @@ def shuffle_null(directions, trial_responses_by_dir, harmonic, n_shuffles, rng):
     all_resp = np.concatenate([trial_responses_by_dir[d] for d in directions])
     total_n = all_resp.shape[0]
 
-    observed_means = np.array([np.mean(trial_responses_by_dir[d]) for d in directions])
+    observed_means = np.array([np.nanmean(trial_responses_by_dir[d]) for d in directions])
     observed_index, _ = vector_sum_index(np.array(directions), observed_means, harmonic)
     if not np.isfinite(observed_index):
         return np.nan, np.full(n_shuffles, np.nan)
@@ -262,10 +262,12 @@ def shuffle_null(directions, trial_responses_by_dir, harmonic, n_shuffles, rng):
     shuffle_idx = np.argsort(rng.random((n_shuffles, total_n)), axis=1)
     shuffled_resp = all_resp[shuffle_idx]
     shuffled_resp = shuffled_resp.reshape(n_shuffles, n_dir, n_per_dir)
-    means = shuffled_resp.mean(axis=2)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        means = np.nanmean(shuffled_resp, axis=2)
 
     vec = means @ unit_vecs
-    denom = means.sum(axis=1)
+    denom = np.nansum(means, axis=1)
     with np.errstate(invalid="ignore", divide="ignore"):
         null_indices = np.abs(vec) / denom
     return observed_index, null_indices

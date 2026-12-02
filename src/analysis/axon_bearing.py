@@ -50,12 +50,18 @@ BASELINE = slice(0, 41)  # 2 ms before the trigger
 
 # --- per cell ----------------------------------------------------------------------
 
-def ei_features(ei: np.ndarray):
+def ei_features(ei: np.ndarray, nl_points: Optional[int] = None):
     """(amin, tmin, noise) per electrode: trough depth, sub-sample trough time, baseline SD."""
     ei = np.asarray(ei, dtype=np.float64)
     n_el, n_t = ei.shape
-    x = ei - np.median(ei[:, BASELINE], axis=1, keepdims=True)
-    noise = 1.4826 * np.median(np.abs(x[:, BASELINE]), axis=1)
+    # Avoid including the somatic trough in the baseline on short pre-trigger EIs (e.g. nl_points=20)
+    if nl_points is not None and nl_points > 2:
+        bl_end = max(2, min(int(nl_points) - 2, BASELINE.stop, n_t))
+    else:
+        bl_end = min(BASELINE.stop, max(2, n_t // 5))
+    bl = slice(0, bl_end)
+    x = ei - np.median(ei[:, bl], axis=1, keepdims=True)
+    noise = 1.4826 * np.median(np.abs(x[:, bl]), axis=1)
     i = np.argmin(x, axis=1)
     ar = np.arange(n_el)
     ic = np.clip(i, 1, n_t - 2)
@@ -89,7 +95,7 @@ def _tukey_fit(X, Y, n_iter=20):
     return beta, w
 
 
-def cell_axon(amin, tmin, pos, pitch, bad=None) -> dict:
+def cell_axon(amin, tmin, pos, pitch, bad=None, fs_khz: float = FS_KHZ) -> dict:
     """Axon estimate for one cell: ``found`` with direction ``u``, speed, ``r2``."""
     from scipy.sparse import csr_matrix
     from scipy.sparse.csgraph import connected_components
@@ -107,7 +113,7 @@ def cell_axon(amin, tmin, pos, pitch, bad=None) -> dict:
         return out
     med = np.median(a[far])
     thr = max(med + BG_K * 1.4826 * np.median(np.abs(a[far] - med)), MIN_FRAC_SOMA * a[s])
-    lat = (np.asarray(tmin, float) - tmin[s]) / FS_KHZ
+    lat = (np.asarray(tmin, float) - tmin[s]) / float(fs_khz or FS_KHZ)
     idx = np.where(a > thr)[0]
     if s not in idx:
         out["reason"] = "soma below threshold"
@@ -131,11 +137,23 @@ def cell_axon(amin, tmin, pos, pitch, bad=None) -> dict:
         return out
     P, L = pos[ax] - ps, lat[ax]
     X = np.column_stack([np.ones_like(L), L])
-    beta, _w = _tukey_fit(X, P)
+    beta, w = _tukey_fit(X, P)
     r0, v = beta[0], beta[1]
     speed = float(np.linalg.norm(v))                      # µm / ms = mm / s
+    # Verify outward propagation away from soma
+    if speed <= 1e-12 or float(np.dot(v, P.mean(0))) <= 0:
+        out["reason"] = "non-outward propagation"
+        return out
     pred = r0[None, :] + L[:, None] * v[None, :]
-    r2 = 1 - np.sum((P - pred) ** 2) / np.sum((P - P.mean(0)) ** 2)
+    w_sum = float(np.sum(w))
+    if w_sum > 0:
+        p_bar = (w[:, None] * P).sum(axis=0) / w_sum
+        ss_res = float(np.sum(w[:, None] * (P - pred) ** 2))
+        ss_tot = float(np.sum(w[:, None] * (P - p_bar) ** 2))
+    else:
+        ss_res = float(np.sum((P - pred) ** 2))
+        ss_tot = float(np.sum((P - P.mean(0)) ** 2))
+    r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
     out.update(found=True, u=v / (speed + 1e-12), speed_m_s=speed / 1000.0, r2=float(r2),
                reach=float(d[ax].max()))
     return out
@@ -324,11 +342,9 @@ def estimate(cells: Dict[int, dict], pos, n_null=100, n_boot=100, seed=0,
     if b.resultant_null_p < 0.05:
         b.verdict = "direction"
         b.bearing_deg = mean_dir
-        th = np.degrees(np.arctan2(U[:, 1], U[:, 0]))
         boot = [_resultant(U[rng.integers(n, size=n)])[1] for _ in range(n_boot)]
         w = (np.array(boot) - mean_dir + 180) % 360 - 180 + mean_dir
         b.bearing_ci = (float(np.percentile(w, 2.5)), float(np.percentile(w, 97.5)))
-        del th
         return b
     b.reason = "the axon directions agree no more than random ones on this array would."
     return b

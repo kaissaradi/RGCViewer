@@ -180,19 +180,25 @@ def _windowed_amplitude(psth, bin_ms, t0, t1, target_hz, win_s, step_s):
     cell is not following the stimulus.
     """
     dt = bin_ms / 1000.0
-    a, b = int(round(t0 / dt)), int(round(t1 / dt))
+    if dt <= 0 or len(psth) == 0:
+        return np.array([]), np.array([]), np.array([])
+    a = max(0, int(round(t0 / dt)))
+    b = min(len(psth), int(round(t1 / dt)))
     w, st = max(int(round(win_s / dt)), 8), max(int(round(step_s / dt)), 1)
     if b - a < w:
         return np.array([]), np.array([]), np.array([])
     freqs = np.fft.rfftfreq(w, d=dt)
+    nyquist = float(freqs[-1]) if len(freqs) else 0.0
     centres, amps, snrs = [], [], []
     for s0 in range(0, (b - a) - w + 1, st):
         seg = np.asarray(psth[a + s0:a + s0 + w], dtype=float)
+        if len(seg) != w:
+            continue
         seg = seg - seg.mean()
         spec = np.abs(np.fft.rfft(seg))
         centre = (s0 + w / 2.0) * dt
         f = target_hz(centre)
-        if not np.isfinite(f) or f <= 0:
+        if not np.isfinite(f) or f <= 0 or f > nyquist:
             continue
         k = int(np.argmin(np.abs(freqs - f)))
         if k == 0:
@@ -258,19 +264,39 @@ def transition_responses(psth, timing: ChirpTiming, bin_ms,
     psth = np.asarray(psth, dtype=float)
     n = len(psth)
     out = []
+    # Fallback spontaneous grey baseline for transitions at t0 == 0 (no pre-window):
+    # use the grey period right before the frequency sweep, or the end-of-step grey.
+    grey_fallback = float("nan")
+    for name in ("grey_1", "grey_2", "grey_3"):
+        span = timing.phases().get(name)
+        if span is not None:
+            ga = max(0, int(round(span[0] / dt)))
+            gb = min(n, int(round(span[1] / dt)))
+            if gb > ga:
+                grey_fallback = float(psth[ga:gb].mean())
+                break
     for label, t0, polarity in timing.transitions:
         a = int(round(t0 / dt))
         b = min(int(round((t0 + window_s) / dt)), n)
         if a >= n or b <= a:
             continue
         pre_a = max(int(round((t0 - 0.5) / dt)), 0)
-        baseline = float(psth[pre_a:a].mean()) if a > pre_a else float("nan")
+        baseline = float(psth[pre_a:a].mean()) if a > pre_a else grey_fallback
         peak = float(psth[a:b].max())
         out.append({
             "label": label, "time_s": t0, "polarity": polarity,
             "peak_hz": peak, "baseline_hz": baseline,
             "delta_hz": peak - baseline if np.isfinite(baseline) else peak,
         })
+    # If grey_fallback was still NaN (custom timing without grey phases), borrow
+    # the median of finite baselines from other transitions so t0=0 isn't biased.
+    finite_bl = [r["baseline_hz"] for r in out if np.isfinite(r["baseline_hz"])]
+    if finite_bl:
+        fb = float(np.median(finite_bl))
+        for r in out:
+            if not np.isfinite(r["baseline_hz"]):
+                r["baseline_hz"] = fb
+                r["delta_hz"] = r["peak_hz"] - fb
     return out
 
 

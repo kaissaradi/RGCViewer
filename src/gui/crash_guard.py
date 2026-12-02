@@ -13,6 +13,7 @@ keeps running.
 
 import logging
 import sys
+import threading
 import traceback
 from datetime import datetime
 from pathlib import Path
@@ -23,6 +24,7 @@ ERROR_LOG = Path.home() / ".encore" / "logs" / "errors.log"
 CRASH_LOG = Path.home() / ".encore" / "logs" / "crash.log"
 # Qt warnings written to CRASH_LOG per session; a paint loop can log thousands.
 MAX_QT_MESSAGES = 200
+_crash_lock = threading.Lock()
 
 
 def _write_log(text, path):
@@ -41,19 +43,29 @@ def _write_log(text, path):
 
 def _tell_the_user(exc):
     try:
+        from qtpy.QtCore import QThread, QTimer
         from qtpy.QtWidgets import QApplication
     except Exception:
         return
     app = QApplication.instance()
     if app is None:
         return
-    for widget in app.topLevelWidgets():
-        bar = getattr(widget, "status_bar", None)
-        if bar is not None and hasattr(bar, "showMessage"):
-            bar.showMessage(
-                f"Internal error: {type(exc).__name__}: {exc} "
-                f"(details in {ERROR_LOG})", 15000)
-            return
+    msg = (
+        f"Internal error: {type(exc).__name__}: {exc} "
+        f"(details in {ERROR_LOG})"
+    )
+
+    def _show():
+        for widget in app.topLevelWidgets():
+            bar = getattr(widget, "status_bar", None)
+            if bar is not None and hasattr(bar, "showMessage"):
+                bar.showMessage(msg, 15000)
+                return
+
+    if QThread.currentThread() == app.thread():
+        _show()
+    else:
+        QTimer.singleShot(0, app, _show)
 
 
 def make_hook(log_path=None):
@@ -92,10 +104,18 @@ def install_crash_trace(log_path=None):
     import faulthandler
     path = Path(log_path) if log_path is not None else CRASH_LOG
     _write_log("session start\n", path)
+    old_file = _crash_file
     try:
-        _crash_file = open(path, "a", encoding="utf-8")
+        new_file = open(path, "a", encoding="utf-8")
     except OSError:
         return None
+    with _crash_lock:
+        _crash_file = new_file
+    if old_file is not None and old_file is not new_file:
+        try:
+            old_file.close()
+        except OSError:
+            pass
     faulthandler.enable(file=_crash_file, all_threads=True)
 
     try:
@@ -106,17 +126,22 @@ def install_crash_trace(log_path=None):
     previous = [None]
 
     def handler(mode, context, message):
-        if mode != QtMsgType.QtDebugMsg and count[0] < MAX_QT_MESSAGES:
-            count[0] += 1
-            try:
-                _crash_file.write(f"Qt {getattr(mode, 'name', mode)}: {message}\n")
-                _crash_file.flush()
-            except (OSError, ValueError):
-                pass
+        if mode != QtMsgType.QtDebugMsg:
+            with _crash_lock:
+                if count[0] < MAX_QT_MESSAGES and _crash_file is not None:
+                    count[0] += 1
+                    try:
+                        _crash_file.write(f"Qt {getattr(mode, 'name', mode)}: {message}\n")
+                        _crash_file.flush()
+                    except (OSError, ValueError):
+                        pass
         if previous[0] is not None:
             previous[0](mode, context, message)
-        else:
-            sys.stderr.write(message + "\n")
+        elif sys.stderr is not None:
+            try:
+                sys.stderr.write(message + "\n")
+            except OSError:
+                pass
 
     previous[0] = qInstallMessageHandler(handler)
     return path

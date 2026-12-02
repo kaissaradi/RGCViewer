@@ -290,6 +290,8 @@ class RawPanel(QWidget):
         bg = colors.get("bg_panel", "#18191C")
         ax_pen = pg.mkPen(colors.get("border_default", "#3D3F48"))
         text_pen = pg.mkPen(colors.get("text_secondary", "#9B9DA6"))
+        dom_color = colors.get("plot_line", colors.get("text_primary", "#F0F0F5"))
+        nb_color = colors.get("plot_scatter", "#6B8FD4")
 
         for pw in (self._minimap_plot, self._main_plot, self._lanes_plot):
             pw.setBackground(bg)
@@ -297,6 +299,23 @@ class RawPanel(QWidget):
                 ax = pw.getAxis(axis)
                 ax.setPen(ax_pen)
                 ax.setTextPen(text_pen)
+
+        if hasattr(self, "_trace_dom"):
+            self._trace_dom.setPen(pg.mkPen(dom_color, width=1.1))
+        if hasattr(self, "_trace_n1"):
+            c1 = pg.mkColor(nb_color)
+            c1.setAlpha(170)
+            self._trace_n1.setPen(pg.mkPen(c1, width=1))
+        if hasattr(self, "_trace_n2"):
+            c2 = pg.mkColor(nb_color)
+            c2.setAlpha(120)
+            self._trace_n2.setPen(pg.mkPen(c2, width=1))
+        if hasattr(self, "_chan_label_dom"):
+            self._chan_label_dom.setColor(colors.get("text_primary", dom_color))
+        if hasattr(self, "_chan_label_n1"):
+            self._chan_label_n1.setColor(nb_color)
+        if hasattr(self, "_chan_label_n2"):
+            self._chan_label_n2.setColor(colors.get("text_secondary", nb_color))
 
         # Re-render with current cluster if one is loaded
         if self.current_cluster_id is not None:
@@ -1001,6 +1020,8 @@ class RawPanel(QWidget):
         if not show:
             self._trace_n1.hide()
             self._trace_n2.hide()
+            self._chan_label_n1.hide()
+            self._chan_label_n2.hide()
         else:
             # Trigger re-load so workers fetch neighbour channels
             if self.current_cluster_id is not None:
@@ -1011,9 +1032,10 @@ class RawPanel(QWidget):
         if not show:
             for item in self._other_spike_plots:
                 item.hide()
-        else:
-            # Re-render the current window (spike data is already in memory)
-            self._redraw_spike_overlays_from_cache()
+            for item in getattr(self, "_lane_items", [])[1:]:
+                item.hide()
+        # Re-render the current window (updates lane rows + legend cleanly)
+        self._redraw_spike_overlays_from_cache()
 
     # ─────────────────────────────────────────────────────────────────────────
     # Spike click identification
@@ -1172,7 +1194,10 @@ class RawPanel(QWidget):
         self._stop_worker()
 
         dm = self.main_window.data_manager
+        dm_gen = getattr(dm, "generation", None)
         load_neighbours = self._chk_neighbours.isChecked()
+        req_id = getattr(self, "_fetch_req_id", 0) + 1
+        self._fetch_req_id = req_id
 
         worker = _RawLoadWorker(
             dm,
@@ -1185,8 +1210,20 @@ class RawPanel(QWidget):
         )
         thread = QThread(self)
         worker.moveToThread(thread)
-        worker.finished.connect(self._on_data_loaded)
-        worker.error.connect(self._on_data_error)
+        worker.finished.connect(
+            lambda cid, raw, chs, s_t, e_t, _dm=dm, _gen=dm_gen, _req=req_id: (
+                self._on_data_loaded(
+                    cid, raw, chs, s_t, e_t, _dm=_dm, _gen=_gen, _req=_req
+                )
+            )
+        )
+        worker.error.connect(
+            lambda msg, _req=req_id: self._on_data_error(msg, _req=_req)
+        )
+        worker.finished.connect(thread.quit)
+        worker.error.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
         thread.started.connect(worker.run)
 
         self._worker = worker
@@ -1194,14 +1231,52 @@ class RawPanel(QWidget):
         thread.start()
 
     def _stop_worker(self) -> None:
-        if self._worker_thread and self._worker_thread.isRunning():
-            self._worker_thread.quit()
-            if not self._worker_thread.wait(2000):
-                logger.warning("RawPanel worker did not stop cleanly; terminating")
-                self._worker_thread.terminate()
-                self._worker_thread.wait(500)
+        """Retire any in-flight raw read without unsafe QThread.terminate().
+
+        Calling terminate() while _RawLoadWorker holds RAW_READ_LOCK would
+        permanently deadlock every subsequent raw read in the app.
+        """
+        thread = self._worker_thread
+        worker = self._worker
         self._worker_thread = None
         self._worker = None
+        if thread is None:
+            return
+        if worker is not None:
+            for sig in (worker.finished, worker.error):
+                try:
+                    sig.disconnect()
+                except (TypeError, RuntimeError):
+                    pass
+        try:
+            running = thread.isRunning()
+        except RuntimeError:
+            return
+        if running:
+            retired = getattr(self, "_retired_raw_threads", None)
+            if retired is None:
+                retired = self._retired_raw_threads = []
+            entry = (thread, worker)
+            retired.append(entry)
+
+            def _drop(e=entry):
+                if e in retired:
+                    retired.remove(e)
+                try:
+                    if e[1] is not None:
+                        e[1].deleteLater()
+                except RuntimeError:
+                    pass
+                try:
+                    e[0].deleteLater()
+                except RuntimeError:
+                    pass
+
+            try:
+                thread.finished.connect(_drop)
+                thread.quit()
+            except RuntimeError:
+                pass
 
     # ─────────────────────────────────────────────────────────────────────────
     # Worker finished → render
@@ -1214,21 +1289,31 @@ class RawPanel(QWidget):
         channels: list,
         start_t: float,
         end_t: float,
+        _dm=None,
+        _gen=None,
+        _req=None,
     ) -> None:
         """Runs on the main thread (via Qt signal). Renders the loaded data."""
-        # Guard: stale result from a previous selection
-        if cluster_id != self.current_cluster_id:
+        # Guard: stale result from a previous selection, window, or dataset
+        dm = self.main_window.data_manager
+        if (
+            cluster_id != self.current_cluster_id
+            or (_dm is not None and dm is not _dm)
+            or (_gen is not None and getattr(dm, "generation", None) != _gen)
+            or (_req is not None and _req != getattr(self, "_fetch_req_id", None))
+        ):
+            self._cleanup_worker_thread()
             return
 
         try:
-            dm = self.main_window.data_manager
-            dm.sampling_rate
+            sr = float(getattr(dm, "sampling_rate", 20_000.0) or 20_000.0)
             n = raw_data.shape[1]
-            t = np.linspace(start_t, end_t, n)
+            # Exact sample-aligned time axis (no stretching at clipped recording edges)
+            t = start_t + np.arange(n, dtype=np.float64) / sr
 
-            # ── Compute shared vertical scale from dom trace ───────────────────
+            # ── Median-center channels so per-channel DC offsets never collide ──
             dom_row = 0  # row 0 is always dom_chan (see worker)
-            dom_data = raw_data[dom_row]
+            dom_data = raw_data[dom_row] - float(np.median(raw_data[dom_row]))
 
             # Use robust range: 5th–95th percentile to avoid huge outlier spikes
             # dominating the scale, then add headroom.
@@ -1244,15 +1329,19 @@ class RawPanel(QWidget):
             # ── Neighbour traces ──────────────────────────────────────────────
             show_nb = self._chk_neighbours.isChecked() and len(channels) > 1
 
+            nb1_centered = None
+            nb2_centered = None
             if show_nb and len(channels) > 1:
-                nb1_data = raw_data[1] + offset_step  # one step above dom
+                nb1_centered = raw_data[1] - float(np.median(raw_data[1]))
+                nb1_data = nb1_centered + offset_step  # one step above dom
                 self._trace_n1.setData(t, nb1_data)
                 self._trace_n1.show()
             else:
                 self._trace_n1.hide()
 
             if show_nb and len(channels) > 2:
-                nb2_data = raw_data[2] + offset_step * 2  # two steps above dom
+                nb2_centered = raw_data[2] - float(np.median(raw_data[2]))
+                nb2_data = nb2_centered + offset_step * 2  # two steps above dom
                 self._trace_n2.setData(t, nb2_data)
                 self._trace_n2.show()
             else:
@@ -1261,25 +1350,21 @@ class RawPanel(QWidget):
             # ── Channel labels (left edge of plot, at each trace baseline) ────
             label_x = start_t + (end_t - start_t) * 0.002  # 0.2% from left
             self._chan_label_dom.setText(f" ch{self.dom_chan}")
-            self._chan_label_dom.setPos(label_x, float(np.mean(dom_data)))
+            self._chan_label_dom.setPos(label_x, 0.0)
             self._chan_label_dom.show()
 
-            if show_nb and len(channels) > 1:
+            if show_nb and len(channels) > 1 and nb1_centered is not None:
                 ch1 = channels[1]
                 self._chan_label_n1.setText(f" ch{ch1}")
-                self._chan_label_n1.setPos(
-                    label_x, float(np.mean(raw_data[1])) + offset_step
-                )
+                self._chan_label_n1.setPos(label_x, offset_step)
                 self._chan_label_n1.show()
             else:
                 self._chan_label_n1.hide()
 
-            if show_nb and len(channels) > 2:
+            if show_nb and len(channels) > 2 and nb2_centered is not None:
                 ch2 = channels[2]
                 self._chan_label_n2.setText(f" ch{ch2}")
-                self._chan_label_n2.setPos(
-                    label_x, float(np.mean(raw_data[2])) + offset_step * 2
-                )
+                self._chan_label_n2.setPos(label_x, offset_step * 2)
                 self._chan_label_n2.show()
             else:
                 self._chan_label_n2.hide()
@@ -1353,16 +1438,19 @@ class RawPanel(QWidget):
             self._cleanup_worker_thread()
 
     def _cleanup_worker_thread(self) -> None:
-        if self._worker_thread:
-            self._worker_thread.quit()
-            if not self._worker_thread.wait(2000):
-                logger.warning("RawPanel worker cleanup timed out; terminating")
-                self._worker_thread.terminate()
-                self._worker_thread.wait(500)
-            self._worker_thread = None
-            self._worker = None
+        thread = self._worker_thread
+        self._worker_thread = None
+        self._worker = None
+        if thread is not None:
+            try:
+                thread.quit()
+            except RuntimeError:
+                pass
 
-    def _on_data_error(self, msg: str) -> None:
+    def _on_data_error(self, msg: str, _req=None) -> None:
+        if _req is not None and _req != getattr(self, "_fetch_req_id", None):
+            self._cleanup_worker_thread()
+            return
         logger.error("RawPanel worker error: %s", msg)
         self.error_message.emit(msg)
         self._cleanup_worker_thread()
@@ -1515,8 +1603,10 @@ class RawPanel(QWidget):
                 f"<span style='color:rgb({r},{g},{b});'>●</span>"
                 f"&nbsp;C{cluster_id}&nbsp;{badge}"
             )
+            colors = self.main_window.get_current_colors()
             lbl.setStyleSheet(
-                f"font-size: 11px; font-weight: {weight}; color: #C8C9CF;"
+                f"font-size: 11px; font-weight: {weight}; "
+                f"color: {colors.get('text_primary', '#C8C9CF')};"
             )
             lbl.setToolTip(
                 f"Cluster {cluster_id}  ({info['label']})\n"

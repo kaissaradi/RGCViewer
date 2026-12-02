@@ -643,12 +643,11 @@ def test_compute_standard_plots_caps_acg_spikes():
     data = dm._compute_standard_plots(0)
 
     assert data['acg_norm'] is not None
-    # If 10,000 cap is used on 15,000 spikes, the density is reduced to 2/3.
-    # So the normalized ACG sum should be close to 100 * (2/3) = 66.67.
-    # If the normalization was incorrectly using the uncapped count (15,000),
-    # the sum would be close to 44.4.
+    # 15,000 spikes spaced by 2 ms have 100 neighbours per spike within ±100 ms.
+    # Subsampling to 10,000 spikes rescales by (n_orig / n_sub) so the
+    # normalized ACG conditional rate remains unbiased (~100, not 66.7).
     acg_sum = np.sum(data['acg_norm'])
-    assert acg_sum == pytest.approx(65.88, abs=1.0)
+    assert acg_sum == pytest.approx(100.0, abs=1.0)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

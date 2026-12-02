@@ -31,7 +31,7 @@ from ...analysis import barcode as bc
 from ...analysis import mosaic_stats as ms
 from ...analysis import rf_geometry
 from ...analysis.class_names import canonical_type
-from ..theme import apply_plot_theme, plot_field, resolve_theme_colors
+from ..theme import apply_plot_theme, resolve_theme_colors
 
 logger = logging.getLogger(__name__)
 
@@ -139,14 +139,25 @@ def can_have_data(dm, cells, feature) -> set:
 
 def rf_fits(dm, cells) -> Dict[int, Optional[rf_geometry.RFFit]]:
     vp = getattr(dm, "vision_params", None)
-    if vp is None:
+    bridge = getattr(dm, "reference_bridge", None)
+    if vp is None and bridge is None:
         return {}
     out = {}
     for cid in cells:
+        fit = None
+        vid = None
         try:
-            out[cid] = rf_geometry.raw_rf_fit(vp, dm.get_vision_id_for_cluster(int(cid)))
+            vid = dm.get_vision_id_for_cluster(int(cid))
+            if vp is not None:
+                fit = rf_geometry.raw_rf_fit(vp, vid)
         except Exception:
-            out[cid] = None
+            fit = None
+        if fit is None and bridge is not None and vid is not None:
+            try:
+                fit = bridge.get_rf_fit(vid)
+            except Exception:
+                fit = None
+        out[cid] = fit
     return out
 
 
@@ -315,6 +326,7 @@ class TypesPanel(QWidget):
         dm = getattr(w, "data_manager", None)
         if dm is None:
             self._clear()
+            self._poll.stop()
             self.status.setText("Open a run to see its classes.")
             return
         group_of, order = tree_groups(w)
@@ -334,10 +346,16 @@ class TypesPanel(QWidget):
         self._draw_barcode(rows, group_of, order, signed, xlabel, feature)
         self._draw_atlas(dm, group_of, order)
         if feature == "Chirp response" and not getattr(dm, "chirp_available", False):
+            self._poll.stop()
             self.status.setText("This run has no chirp data. Pick another row type above.")
             return
         possible = can_have_data(dm, group_of, feature)
         waiting = len(possible - set(rows))
+        # Stop 3 s background polling once all available cells are populated
+        if waiting == 0 and self._poll.isActive():
+            self._poll.stop()
+        elif waiting > 0 and self.isVisible() and not self._poll.isActive():
+            self._poll.start()
         never = len(group_of) - len(possible)
         what = {"STA time course": "no STA (not in the Vision files)",
                 "Chirp response": "no chirp response"}.get(feature, "no data")
@@ -381,6 +399,8 @@ class TypesPanel(QWidget):
                 [[(width - 1 - k + 0.5, str(k)) for k in range(0, width, 5)], []])
         else:
             self.bar_plot.getAxis("bottom").setTicks(None)
+        if feature == "Chirp response":
+            xlabel = "bin index"
         self.bar_plot.setLabel("bottom", xlabel)
         self.bar_plot.setXRange(0, width + 1.5, padding=0)
         self.bar_plot.setYRange(0, n_rows, padding=0)

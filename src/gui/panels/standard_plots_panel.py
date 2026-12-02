@@ -514,6 +514,22 @@ class StandardPlotsPanel(QWidget):
             height = abs(y_top - y_bottom)
             self._array_bg_image.setRect(QRectF(x0, bottom, x1 - x0, height))
 
+            # Match screen-aligned electrode orientation so photo & electrodes register
+            from .. import array_orientation
+            from qtpy.QtGui import QTransform
+            mat = array_orientation.display_matrix(
+                getattr(self.main_window, "data_manager", None)
+            )
+            if mat is not None:
+                t = QTransform(
+                    float(mat[0, 0]), float(mat[1, 0]),
+                    float(mat[0, 1]), float(mat[1, 1]),
+                    0.0, 0.0,
+                )
+                self._array_bg_image.setTransform(t)
+            else:
+                self._array_bg_image.resetTransform()
+
         except Exception as e:
             logger.warning(f"Failed to load array image: {e}")
             self._has_valid_array_transform = False
@@ -812,12 +828,17 @@ class StandardPlotsPanel(QWidget):
                 plot.enableAutoRange()
             return
 
-        # Guard: if acg_norm is absent the cluster has no usable data yet
-        if data is None or data.get("acg_norm") is None:
+        # Guard: if data itself is None, nothing can be drawn yet.
+        # Low-spike cells (<= 50 spikes) have acg_norm=None but still have ISI/FR,
+        # so do NOT early-return before drawing ISI and firing rate.
+        if data is None:
             self._acg_line.setData([], [])
             self._ccg_bar.setVisible(False)
             self._isi_curve.setData([], [])
             self._fr_rate_curve.setData([], [])
+            self._amp_curve.setData([], [])
+            for plot in plots_to_update:
+                plot.enableAutoRange()
             return
 
         # ------------------------------------------------------------------
@@ -856,41 +877,33 @@ class StandardPlotsPanel(QWidget):
                                 and len(spikes2) > 1
                             ):
                                 sr = float(dm.sampling_rate)
-                                s1 = (np.asarray(spikes1) / sr * 1000).astype(int)
-                                s2 = (np.asarray(spikes2) / sr * 1000).astype(int)
-                                duration = int(max(np.max(s1), np.max(s2)))
-
-                                if duration > 0:
-                                    from scipy.signal import correlate
-
-                                    bins = np.arange(0, duration + 1, 1, dtype=int)
-                                    b1, _ = np.histogram(s1, bins=bins)
-                                    b2, _ = np.histogram(s2, bins=bins)
-
-                                    if len(b1) > 0 and len(b2) > 0:
-                                        c1 = b1 - np.mean(b1)
-                                        c2 = b2 - np.mean(b2)
-                                        ccg_full = correlate(c1, c2, mode="full")
-
-                                        zero = len(ccg_full) // 2
-                                        lag = 100
-                                        ccg_sym = ccg_full[zero - lag : zero + lag + 1]
-                                        lags = np.arange(-lag, lag + 1)
-
-                                        var = np.sqrt(np.var(b1) * np.var(b2))
-                                        norm = (
-                                            ccg_sym / var / len(b1)
-                                            if var != 0
-                                            else ccg_sym.astype(float)
-                                        )
-
-                                        self._ccg_bar.setOpts(x=lags, height=norm)
-                                        self._ccg_bar.setVisible(True)
-                                        self._acg_line.setVisible(False)
-                                        self._acg_zero_line.setVisible(True)
-                                        self.acg_plot.setTitle(self._small_title(
-                                            f"CCG: {cluster_id} VS {similar_id}"))
-                                        showing_ccg = True
+                                s1 = np.sort(np.asarray(spikes1, dtype=np.float64) / sr * 1000.0)
+                                s2 = np.sort(np.asarray(spikes2, dtype=np.float64) / sr * 1000.0)
+                                lag = 100
+                                # Fast O(N * k) two-pointer lag histogram (avoids dense full-recording FFT freeze)
+                                if len(s1) > 10_000:
+                                    step1 = max(1, len(s1) // 10_000)
+                                    s1 = s1[::step1]
+                                lo = np.searchsorted(s2, s1 - (lag + 0.5), side="left")
+                                hi = np.searchsorted(s2, s1 + (lag + 0.5), side="right")
+                                counts = np.zeros(2 * lag + 1, dtype=np.float64)
+                                for i_s, (a_idx, b_idx) in enumerate(zip(lo, hi)):
+                                    if b_idx > a_idx:
+                                        diffs = np.rint(s2[a_idx:b_idx] - s1[i_s]).astype(np.int64)
+                                        in_rng = (diffs >= -lag) & (diffs <= lag)
+                                        if np.any(in_rng):
+                                            counts += np.bincount(
+                                                diffs[in_rng] + lag, minlength=2 * lag + 1
+                                            )
+                                lags = np.arange(-lag, lag + 1)
+                                norm = counts / max(float(len(s1)), 1.0)
+                                self._ccg_bar.setOpts(x=lags, height=norm)
+                                self._ccg_bar.setVisible(True)
+                                self._acg_line.setVisible(False)
+                                self._acg_zero_line.setVisible(True)
+                                self.acg_plot.setTitle(self._small_title(
+                                    f"CCG: {cluster_id} VS {similar_id}"))
+                                showing_ccg = True
                         except Exception as exc:
                             # Say so on the plot. A silent fallback showed the
                             # ACG where the user expected a CCG (PLAN.md Q22).
@@ -1009,8 +1022,13 @@ class StandardPlotsPanel(QWidget):
                 and _spikes_raw.size > 10:
             _amps = dm.get_cluster_spike_amplitudes(cluster_id)
             _amps = np.asarray(_amps, float) if _amps is not None else np.array([])
-            if _amps.size == _spikes_raw.size:
-                edges = np.append(fr_bin_centers, fr_bin_centers[-1] + np.diff(fr_bin_centers[-2:]))
+            if _amps.size == _spikes_raw.size and len(fr_bin_centers) >= 2:
+                half_w = 0.5 * float(fr_bin_centers[1] - fr_bin_centers[0])
+                edges = np.concatenate([
+                    [fr_bin_centers[0] - half_w],
+                    0.5 * (fr_bin_centers[:-1] + fr_bin_centers[1:]),
+                    [fr_bin_centers[-1] + half_w],
+                ])
                 t_s = _spikes_raw / float(dm.sampling_rate)
                 total, _ = np.histogram(t_s, bins=edges, weights=_amps)
                 count, _ = np.histogram(t_s, bins=edges)
@@ -1021,8 +1039,11 @@ class StandardPlotsPanel(QWidget):
             amp_y = np.asarray(amp_y, float)
             med = np.nanmedian(np.abs(amp_y))
             pct = 100.0 * np.abs(amp_y) / med if np.isfinite(med) and med > 0 else amp_y
-            self._amp_curve.setData(np.asarray(amp_x, float), np.nan_to_num(pct, nan=100.0))
-            self._amp_vb.setYRange(0, max(150.0, float(np.nanmax(pct)) * 1.05), padding=0)
+            # Honest dropout gaps instead of fake 100% values in silent bins
+            self._amp_curve.setData(np.asarray(amp_x, float), pct, connect="finite")
+            finite_pct = pct[np.isfinite(pct)]
+            ymax = float(np.max(finite_pct)) * 1.05 if finite_pct.size else 150.0
+            self._amp_vb.setYRange(0, max(150.0, ymax), padding=0)
         else:
             self._amp_curve.setData([], [])
             pct = None
@@ -1038,6 +1059,7 @@ class StandardPlotsPanel(QWidget):
             f"FIRING RATE (line) · AMPLITUDE (right axis)</span>"
             + (f"<span style='color:{tone}; font-size:10px;'> — {stab_verdict}</span>" if stab_verdict else ""))
 
-        # Re-enable auto-range after batch updates
-        for plot in plots_to_update:
-            plot.enableAutoRange()
+        # Re-enable auto-range only on Y (preserving explicit X presets on ISI/ACG & array bounds)
+        self.fr_plot.enableAutoRange()
+        self.acg_plot.enableAutoRange(axis="y")
+        self.isi_plot.enableAutoRange(axis="y")

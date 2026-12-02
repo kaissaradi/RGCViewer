@@ -188,18 +188,29 @@ class VisionLoadWorker(QObject):
     finished = Signal(bool, str, bool)  # success, message, is_partial
     progress = Signal(str)
 
-    def __init__(self, data_manager, vision_dir_name):
+    def __init__(self, data_manager, vision_dir_name, dataset_name=None):
         super().__init__()
         self.dm = data_manager
         self.vision_dir_name = vision_dir_name
+        self.dataset_name = dataset_name
 
     def run(self):
         try:
             vision_dir = Path(self.vision_dir_name)
             self.progress.emit(f"Loading Vision files from {vision_dir.name}...")
 
-            # Find dataset name dynamically
-            dataset_name = _resolve_vision_dataset_name(vision_dir)
+            # Use explicit dataset_name when already resolved (e.g. from KilosortLoadWorker)
+            # so multi-run parent directories never pick the wrong stem.
+            dataset_name = self.dataset_name
+            if not dataset_name:
+                preferred = (
+                    Path(self.dm.kilosort_dir).name
+                    if getattr(self.dm, "kilosort_dir", None)
+                    else None
+                )
+                dataset_name = _resolve_vision_dataset_name(
+                    vision_dir, preferred_stem=preferred
+                )
             if dataset_name is None:
                 self.finished.emit(
                     False,

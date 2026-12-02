@@ -512,7 +512,7 @@ class ReferenceBridge:
         if fallback is not None:
             return rf_geometry.as_stafit(
                 fallback, getattr(self._ref_params, "runtimemovie_params", None))
-        return stafit
+        return None
 
     def precompute_rf_fits(self, cancelled=None) -> int:
         """Fit the STA of every matched cell whose .params has no fit (background). Returns fits."""
@@ -922,22 +922,36 @@ class MultiBridge:
         return any(b.has_any_grating() for b in self._bridges)
 
     def has_chirp(self, vid, ref_is_vision_only=False) -> bool:
-        return self.pick(vid, "chirp") is not None
+        return any(b.has_chirp(vid, ref_is_vision_only=ref_is_vision_only) for b in self._bridges)
 
     def get_chirp_row(self, vid, ref_is_vision_only=False):
-        return self._call(vid, "chirp", "get_chirp_row")
+        for b in self._bridges:
+            if b.has_chirp(vid, ref_is_vision_only=ref_is_vision_only):
+                return b.get_chirp_row(vid, ref_is_vision_only=ref_is_vision_only)
+        return None
 
     def has_grating(self, vid, ref_is_vision_only=False) -> bool:
-        return self.pick(vid, "grating") is not None
+        return any(b.has_grating(vid, ref_is_vision_only=ref_is_vision_only) for b in self._bridges)
 
     def get_grating_entry(self, vid, ref_is_vision_only=False):
-        return self._call(vid, "grating", "get_grating_entry")
+        for b in self._bridges:
+            if b.has_grating(vid, ref_is_vision_only=ref_is_vision_only):
+                return b.get_grating_entry(vid, ref_is_vision_only=ref_is_vision_only)
+        return None
 
     def get_grating_entry_if_ready(self, vid, ref_is_vision_only=False):
-        return self._call(vid, "grating", "get_grating_entry_if_ready")
+        for b in self._bridges:
+            if b.has_grating(vid, ref_is_vision_only=ref_is_vision_only):
+                entry = b.get_grating_entry_if_ready(vid, ref_is_vision_only=ref_is_vision_only)
+                if entry is not None:
+                    return entry
+        return None
 
     def get_grating_trials(self, vid, ref_is_vision_only=False):
-        return self._call(vid, "grating", "get_grating_trials")
+        for b in self._bridges:
+            if b.has_grating(vid, ref_is_vision_only=ref_is_vision_only):
+                return b.get_grating_trials(vid, ref_is_vision_only=ref_is_vision_only)
+        return None
 
     def precompute_gratings(self, cancelled=None) -> int:
         return sum(b.precompute_gratings(cancelled) for b in self._bridges)
