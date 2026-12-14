@@ -775,7 +775,7 @@ class StandardPlotsPanel(QWidget):
                                         ),
                                     )
 
-                # --- Lock the zoom to perfectly frame the electrodes ---
+                # --- Frame the view: whole-array bounds, or auto-scale to waveforms ---
                 if current_mode in ("Whole Array", "Array Image"):
                     min_x, min_y = np.min(pos, axis=0)
                     max_x, max_y = np.max(pos, axis=0)
@@ -794,6 +794,8 @@ class StandardPlotsPanel(QWidget):
 
                     self.grid_plot.setXRange(min_x - pad_x, max_x + pad_x, padding=0)
                     self.grid_plot.setYRange(min_y - pad_y, max_y + pad_y, padding=0)
+                else:
+                    self.grid_plot.enableAutoRange()
 
         except Exception as e:
             import logging
@@ -824,20 +826,8 @@ class StandardPlotsPanel(QWidget):
             self.acg_plot.setTitle(
                 f"<span style='color:{colors['text_tertiary']}; font-size:10px;'>AUTOCORRELATION — computing…</span>"
             )
-            for plot in plots_to_update:
-                plot.enableAutoRange()
-            return
-
-        # Guard: if data itself is None, nothing can be drawn yet.
-        # Low-spike cells (<= 50 spikes) have acg_norm=None but still have ISI/FR,
-        # so do NOT early-return before drawing ISI and firing rate.
-        if data is None:
-            self._acg_line.setData([], [])
-            self._ccg_bar.setVisible(False)
-            self._isi_curve.setData([], [])
-            self._fr_rate_curve.setData([], [])
-            self._amp_curve.setData([], [])
-            for plot in plots_to_update:
+            # Preserve grid_plot's framing from section 1; re-enable the pending plots.
+            for plot in (self.acg_plot, self.isi_plot, self.fr_plot):
                 plot.enableAutoRange()
             return
 
@@ -1059,7 +1049,8 @@ class StandardPlotsPanel(QWidget):
             f"FIRING RATE (line) · AMPLITUDE (right axis)</span>"
             + (f"<span style='color:{tone}; font-size:10px;'> — {stab_verdict}</span>" if stab_verdict else ""))
 
-        # Re-enable auto-range only on Y (preserving explicit X presets on ISI/ACG & array bounds)
+        # Re-enable auto-range on the remaining plots (preserving explicit X presets
+        # on ISI/ACG; grid_plot already framed itself in section 1).
         self.fr_plot.enableAutoRange()
         self.acg_plot.enableAutoRange(axis="y")
         self.isi_plot.enableAutoRange(axis="y")
