@@ -3,21 +3,6 @@ import argparse
 import logging
 
 
-from qt_bootstrap import prefer_bundled_qt, explain_qt_import_failure
-
-prefer_bundled_qt()
-
-try:
-    from qtpy.QtCore import QCoreApplication, Qt
-    from qtpy.QtGui import QSurfaceFormat
-    from qtpy.QtWidgets import QApplication
-except Exception:
-    # qtpy masks the real reason a binding would not load; show it. Catch
-    # broadly -- QtBindingsNotFoundError has not always subclassed ImportError.
-    explain_qt_import_failure()
-    raise
-from src.gui.main_window import MainWindow
-
 def setup_logging(debug_mode):
     # If not in debug mode, set level to WARNING to hide INFO and DEBUG statements
     log_level = logging.DEBUG if debug_mode else logging.WARNING
@@ -33,6 +18,7 @@ def setup_logging(debug_mode):
         logging.getLogger('matplotlib').setLevel(logging.CRITICAL)
         logging.getLogger('OpenGL').setLevel(logging.CRITICAL)
 
+
 def main():
     parser = argparse.ArgumentParser(description="Encore - Retinal Ganglion Cell Analysis Tool")
     parser.add_argument('--debug', action='store_true', help="Enable debug logging to console")
@@ -40,7 +26,28 @@ def main():
                         help="Open this Kilosort directory instead of the last one used")
     parser.add_argument('--dat-file', default=None,
                         help="Raw .bin/.dat file to enable the Raw trace tab")
+    parser.add_argument('--no-update', action='store_true',
+                        help="Skip checking for updates on startup")
     args = parser.parse_args()
+
+    if not args.no_update:
+        from src.auto_update import maybe_auto_update
+        maybe_auto_update(sys.argv[1:])
+
+    from qt_bootstrap import prefer_bundled_qt, explain_qt_import_failure
+
+    prefer_bundled_qt()
+
+    try:
+        from qtpy.QtCore import QCoreApplication, Qt
+        from qtpy.QtGui import QSurfaceFormat
+        from qtpy.QtWidgets import QApplication
+    except Exception:
+        # qtpy masks the real reason a binding would not load; show it. Catch
+        # broadly -- QtBindingsNotFoundError has not always subclassed ImportError.
+        explain_qt_import_failure()
+        raise
+    from src.gui.main_window import MainWindow
 
     setup_logging(args.debug)
     from src.build_info import describe

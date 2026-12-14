@@ -52,6 +52,9 @@ encore
 | `--debug` | Write DEBUG logs to the console |
 | `--kilosort-dir PATH` | Load this run at start |
 | `--dat-file PATH` | Attach a raw `.bin` / `.dat` file for the Raw tab |
+| `--no-update` | Skip checking `main` (or `beta`) for updates on startup |
+
+Running `encore` automatically checks for updates on your channel (`main` or `beta`) and fast-forwards before opening when newer commits are available (set `ENCORE_NO_AUTO_UPDATE=1` or pass `--no-update` to skip).
 
 ### Optional packages (retinanalysis)
 
